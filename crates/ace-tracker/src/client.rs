@@ -20,34 +20,90 @@ const MAX_STRAY_DATAGRAMS: usize = 16;
 const CONN_ID_TTL: Duration = Duration::from_secs(50);
 const MAX_CONN_CACHE_ENTRIES: usize = 256;
 
+struct CachedConn {
+    conn_id: u64,
+    generation: u64,
+    expires: Instant,
+}
+
 #[derive(Default)]
 struct ConnIdCache {
-    entries: HashMap<SocketAddrV4, (u64, Instant)>,
+    next_gen: u64,
+    entries: HashMap<SocketAddrV4, CachedConn>,
 }
 
 impl ConnIdCache {
-    fn get(&mut self, tracker: SocketAddrV4, now: Instant) -> Option<u64> {
-        self.entries.retain(|_, (_, expires)| *expires > now);
-        self.entries.get(&tracker).map(|(id, _)| *id)
+    fn get(&mut self, tracker: SocketAddrV4, now: Instant) -> Option<(u64, u64)> {
+        self.entries.retain(|_, entry| entry.expires > now);
+        self.entries
+            .get(&tracker)
+            .map(|entry| (entry.conn_id, entry.generation))
     }
 
-    fn insert(&mut self, tracker: SocketAddrV4, conn_id: u64, now: Instant) {
-        self.entries.retain(|_, (_, expires)| *expires > now);
+    fn insert(&mut self, tracker: SocketAddrV4, conn_id: u64, now: Instant) -> u64 {
+        self.entries.retain(|_, entry| entry.expires > now);
         if self.entries.len() >= MAX_CONN_CACHE_ENTRIES && !self.entries.contains_key(&tracker) {
             if let Some(oldest) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, expires))| *expires)
+                .min_by_key(|(_, entry)| entry.expires)
                 .map(|(k, _)| *k)
             {
                 self.entries.remove(&oldest);
             }
         }
-        self.entries.insert(tracker, (conn_id, now + CONN_ID_TTL));
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries.insert(
+            tracker,
+            CachedConn {
+                conn_id,
+                generation,
+                expires: now + CONN_ID_TTL,
+            },
+        );
+        generation
     }
 
-    fn remove(&mut self, tracker: SocketAddrV4) {
-        self.entries.remove(&tracker);
+    fn remove_if_gen(&mut self, tracker: SocketAddrV4, expected_gen: u64) {
+        if self
+            .entries
+            .get(&tracker)
+            .is_some_and(|entry| entry.generation == expected_gen)
+        {
+            self.entries.remove(&tracker);
+        }
+    }
+}
+
+enum ConnectOrCachedAnnounce {
+    Connected(u64),
+    CachedAnnounce(Vec<SocketAddrV4>),
+}
+
+fn datagram_txid(pkt: &[u8]) -> Option<u32> {
+    (pkt.len() >= 8).then(|| u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]))
+}
+
+fn parse_connect_datagram(pkt: &[u8], expected_txid: u32) -> Option<Result<u64>> {
+    if datagram_txid(pkt)? != expected_txid {
+        return None;
+    }
+    match parse_connect_response(pkt, expected_txid) {
+        Ok(conn_id) => Some(Ok(conn_id)),
+        Err(TrackerError::Tracker(msg)) => Some(Err(TrackerError::Tracker(msg))),
+        Err(_) => None,
+    }
+}
+
+fn parse_announce_datagram(pkt: &[u8], expected_txid: u32) -> Option<Result<Vec<SocketAddrV4>>> {
+    if datagram_txid(pkt)? != expected_txid {
+        return None;
+    }
+    match parse_announce_response(pkt, expected_txid) {
+        Ok((_interval, peers)) => Some(Ok(peers)),
+        Err(TrackerError::Tracker(msg)) => Some(Err(TrackerError::Tracker(msg))),
+        Err(_) => None,
     }
 }
 
@@ -101,16 +157,19 @@ async fn announce_with_options(
     let overall_deadline = tokio::time::Instant::now() + total_timeout;
 
     // Fast path: reuse a recently obtained BEP-15 connection_id (1 RTT). If the tracker
-    // expired or rejected it, drop the cached id and fall back to a fresh connect + announce.
-    let cached_id = cache
+    // explicitly rejects it, invalidate only that generation and fall back to a fresh connect.
+    // If it merely times out after `retry_interval` (e.g. high-RTT tracker > 750 ms), keep its
+    // transaction id active while starting a fresh connect so a valid late reply is still accepted.
+    let mut pending_cached: Option<(u32, u64)> = None;
+    let cached = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(tracker, Instant::now());
-    if let Some(connection_id) = cached_id {
-        let atxid: u32 = rand::random();
+    if let Some((connection_id, cached_gen)) = cached {
+        let cached_atxid: u32 = rand::random();
         let req = build_announce_request(
             connection_id,
-            atxid,
+            cached_atxid,
             infohash,
             peer_id,
             port,
@@ -118,49 +177,83 @@ async fn announce_with_options(
             &transfer,
             event,
         );
-        // Give a cached announce one retry interval before falling back to a fresh connect so
-        // a tracker that silently drops an expired connection_id still fits within the 2 s
-        // discovery deadline.
         let fast_deadline = overall_deadline.min(tokio::time::Instant::now() + retry_interval);
-        match send_and_recv(&sock, &req, atxid, &mut buf, retry_interval, fast_deadline).await {
-            Ok(n) => match parse_announce_response(&buf[..n], atxid) {
-                Ok((_interval, peers)) => return Ok(peers),
-                Err(_) => {
-                    cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(tracker);
-                }
-            },
+        match send_and_parse(
+            &sock,
+            &req,
+            &mut buf,
+            retry_interval,
+            fast_deadline,
+            |pkt| parse_announce_datagram(pkt, cached_atxid),
+        )
+        .await
+        {
+            Ok(peers) => return Ok(peers),
+            Err(TrackerError::Timeout) => {
+                // Keep the in-flight cached announce live during fallback so a slow-but-healthy
+                // tracker (RTT > retry_interval) can still complete in 1 RTT.
+                pending_cached = Some((cached_atxid, cached_gen));
+            }
             Err(_) => {
                 cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(tracker);
+                    .remove_if_gen(tracker, cached_gen);
             }
         }
     }
 
-    // Fresh connect (with bounded UDP retry).
-    let ctxid: u32 = rand::random();
+    // Fresh connect (with bounded UDP retry; still accepts a valid late reply to a timed-out
+    // cached announce on the same socket).
+    let mut ctxid: u32 = rand::random();
+    while pending_cached.is_some_and(|(atxid, _)| atxid == ctxid) {
+        ctxid = rand::random();
+    }
     let creq = build_connect_request(ctxid);
-    let n = send_and_recv(
+    let pending_atxid = pending_cached.map(|(atxid, _)| atxid);
+    let connect_result = send_and_parse(
         &sock,
         &creq,
-        ctxid,
         &mut buf,
         retry_interval,
         overall_deadline,
+        |pkt| {
+            if let Some(res) = parse_connect_datagram(pkt, ctxid) {
+                return Some(res.map(ConnectOrCachedAnnounce::Connected));
+            }
+            if let Some(cached_atxid) = pending_atxid {
+                if let Some(Ok(peers)) = parse_announce_datagram(pkt, cached_atxid) {
+                    return Some(Ok(ConnectOrCachedAnnounce::CachedAnnounce(peers)));
+                }
+            }
+            None
+        },
     )
-    .await?;
-    let connection_id = parse_connect_response(&buf[..n], ctxid)?;
+    .await;
+    let connection_id = match connect_result {
+        Ok(ConnectOrCachedAnnounce::CachedAnnounce(peers)) => return Ok(peers),
+        Ok(ConnectOrCachedAnnounce::Connected(conn_id)) => conn_id,
+        Err(err) => {
+            if let Some((_, cached_gen)) = pending_cached {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_if_gen(tracker, cached_gen);
+            }
+            return Err(err);
+        }
+    };
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(tracker, connection_id, Instant::now());
 
-    // Announce (with bounded UDP retry; skips late duplicate connect replies by txid).
-    let atxid: u32 = rand::random();
+    // Announce (with bounded UDP retry; skips late duplicate connect replies by txid and still
+    // accepts a valid late cached-announce reply if one arrives first).
+    let mut atxid: u32 = rand::random();
+    while atxid == ctxid || pending_atxid == Some(atxid) {
+        atxid = rand::random();
+    }
     let req = build_announce_request(
         connection_id,
         atxid,
@@ -171,38 +264,51 @@ async fn announce_with_options(
         &transfer,
         event,
     );
-    let n = send_and_recv(
+    send_and_parse(
         &sock,
         &req,
-        atxid,
         &mut buf,
         retry_interval,
         overall_deadline,
+        |pkt| {
+            if let Some(res) = parse_announce_datagram(pkt, atxid) {
+                return Some(res);
+            }
+            if let Some(cached_atxid) = pending_atxid {
+                if let Some(Ok(peers)) = parse_announce_datagram(pkt, cached_atxid) {
+                    return Some(Ok(peers));
+                }
+            }
+            None
+        },
     )
-    .await?;
-    let (_interval, peers) = parse_announce_response(&buf[..n], atxid)?;
-    Ok(peers)
+    .await
 }
 
-/// Send `req` and wait for a datagram carrying `expected_txid` at bytes `4..8`, resending `req`
-/// every `retry_interval` until `deadline`. Stray datagrams with a different transaction id
-/// (for example a late duplicate `connect` response arriving during `announce`) are skipped up
-/// to `MAX_STRAY_DATAGRAMS` without poisoning the exchange.
-async fn send_and_recv(
+/// Send `req` and wait for a datagram accepted by `parse`, resending `req` every `retry_interval`
+/// until `deadline`. Both send and receive are bounded by `deadline`. Stray or malformed datagrams
+/// (such as a late duplicate `connect` response arriving during `announce`) are skipped up to
+/// `MAX_STRAY_DATAGRAMS` without poisoning the exchange.
+async fn send_and_parse<T>(
     sock: &UdpSocket,
     req: &[u8],
-    expected_txid: u32,
     buf: &mut [u8],
     retry_interval: Duration,
     deadline: tokio::time::Instant,
-) -> Result<usize> {
+    parse: impl Fn(&[u8]) -> Option<Result<T>>,
+) -> Result<T> {
     let mut stray = 0usize;
     loop {
         let now = tokio::time::Instant::now();
-        if now >= deadline {
+        let remaining_total = deadline.saturating_duration_since(now);
+        if remaining_total.is_zero() {
             return Err(TrackerError::Timeout);
         }
-        sock.send(req).await?;
+        match timeout(remaining_total, sock.send(req)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(TrackerError::Timeout),
+        }
         let attempt_deadline = deadline.min(now + retry_interval);
         loop {
             let remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -211,11 +317,8 @@ async fn send_and_recv(
             }
             match timeout(remaining, sock.recv(buf)).await {
                 Ok(Ok(n)) => {
-                    if n >= 8 {
-                        let txid = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                        if txid == expected_txid {
-                            return Ok(n);
-                        }
+                    if let Some(parsed) = parse(&buf[..n]) {
+                        return parsed;
                     }
                     stray += 1;
                     if stray > MAX_STRAY_DATAGRAMS {
@@ -549,7 +652,7 @@ mod tests {
                 let start = Instant::now();
                 for _ in 0..ITERATIONS {
                     if mode == "cold_2rtt" {
-                        cache.lock().unwrap().remove(server_v4);
+                        cache.lock().unwrap().entries.remove(&server_v4);
                     }
                     let peers = announce_with_options(
                         server_v4,
@@ -577,6 +680,99 @@ mod tests {
             }
         }
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn late_cached_announce_reply_succeeds_during_fallback_connect() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = match server.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let server = std::sync::Arc::new(server);
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                let pkt = buf[..n].to_vec();
+                let sock = server.clone();
+                tokio::spawn(async move {
+                    // Simulate a slow-but-healthy 90 ms RTT (> 40 ms retry_interval).
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    if pkt.len() == 16 {
+                        let txid = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                        let mut resp = Vec::new();
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&txid.to_be_bytes());
+                        resp.extend_from_slice(&0xDEAD_BEEFu64.to_be_bytes());
+                        let _ = sock.send_to(&resp, peer).await;
+                    } else if pkt.len() >= 98 {
+                        let txid = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                        let mut ar = Vec::new();
+                        ar.extend_from_slice(&1u32.to_be_bytes());
+                        ar.extend_from_slice(&txid.to_be_bytes());
+                        ar.extend_from_slice(&1800u32.to_be_bytes());
+                        ar.extend_from_slice(&0u32.to_be_bytes());
+                        ar.extend_from_slice(&1u32.to_be_bytes());
+                        ar.extend_from_slice(&[203, 0, 113, 99]);
+                        ar.extend_from_slice(&8621u16.to_be_bytes());
+                        let _ = sock.send_to(&ar, peer).await;
+                    }
+                });
+            }
+        });
+
+        let cache = Mutex::new(ConnIdCache::default());
+        cache
+            .lock()
+            .unwrap()
+            .insert(addr, 0xCAFE_BABE, Instant::now());
+
+        // retry_interval = 40 ms < 90 ms RTT, while total_timeout = 160 ms < 2 RTT (180 ms).
+        // The cached announce times out at 40 ms and starts a fallback connect, then accepts the
+        // valid cached announce reply at ~90 ms instead of discarding it and timing out.
+        let peers = announce_with_options(
+            addr,
+            &[3u8; 20],
+            &[4u8; 20],
+            6881,
+            10,
+            TransferState::default(),
+            AnnounceEvent::Started,
+            &cache,
+            Duration::from_millis(40),
+            Duration::from_millis(160),
+        )
+        .await
+        .expect("late cached announce reply must be accepted during fallback connect");
+        srv.abort();
+        assert_eq!(peers, vec!["203.0.113.99:8621".parse().unwrap()]);
+        // The valid cached entry remains intact.
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .get(addr, Instant::now())
+                .map(|(id, _)| id),
+            Some(0xCAFE_BABE)
+        );
+    }
+
+    #[test]
+    fn stale_cached_attempt_failure_does_not_evict_newer_cache_generation() {
+        let tracker: SocketAddrV4 = "198.51.100.10:2710".parse().unwrap();
+        let now = Instant::now();
+        let mut cache = ConnIdCache::default();
+        let gen1 = cache.insert(tracker, 101, now);
+        let gen2 = cache.insert(tracker, 202, now);
+        assert_ne!(gen1, gen2);
+
+        // Failing attempt using gen1 must not delete gen2.
+        cache.remove_if_gen(tracker, gen1);
+        assert_eq!(cache.get(tracker, now), Some((202, gen2)));
+
+        // Failing attempt using gen2 does delete gen2.
+        cache.remove_if_gen(tracker, gen2);
+        assert_eq!(cache.get(tracker, now), None);
     }
 
     #[tokio::test]
