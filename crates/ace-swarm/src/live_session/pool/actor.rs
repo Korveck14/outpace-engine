@@ -1423,11 +1423,17 @@ impl PoolActor<'_> {
                             && self.continuity.single_source(piece, addr)
                         {
                             if let Some(&started) = self.continuity.requested_at.get(&piece) {
-                                self.continuity.active_peers.note_delivery(
-                                    peer_id,
-                                    piece,
-                                    received_at.duration_since(started),
-                                );
+                                if let Some(delivery_ms) =
+                                    self.continuity.active_peers.note_delivery(
+                                        peer_id,
+                                        piece,
+                                        received_at.duration_since(started),
+                                    )
+                                {
+                                    self.peer_stat(peer_id, |stats| {
+                                        stats.set_delivery_ms(u64::from(delivery_ms))
+                                    });
+                                }
                             }
                         }
                         self.continuity
@@ -1444,6 +1450,7 @@ impl PoolActor<'_> {
                     // Such bytes show that the peer serves us, even if a choke or a timeout
                     // has taken the request back since.
                     self.continuity.active_peers.note_answered(peer_id);
+                    self.peer_stat(peer_id, |stats| stats.set_unanswered_timeouts(0));
                     // Late or unsolicited bytes may still help assembly, but only
                     // a holder can demonstrate progress on an outstanding request.
                     if self.continuity.active_peers.has_in_flight(peer_id, piece) {

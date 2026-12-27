@@ -761,6 +761,11 @@ pub(super) async fn retransmit_stalled_requests(
             continuity.reasm.next_needed()
         );
         continuity.note_request_timeout(&timed_out, now);
+        for (&id, peer) in peers.iter() {
+            peer.stats
+                .stats()
+                .set_unanswered_timeouts(continuity.active_peers.unanswered_timeouts(id));
+        }
         for &piece in &timed_out {
             continuity
                 .active_peers

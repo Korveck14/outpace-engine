@@ -270,7 +270,8 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
             "peer_choking": false, "peer_interested": true,
             "window": {"min_piece": 1200, "max_piece": 1299}, "has_percent": 100.0,
             "download_rate": 81920, "upload_rate": 0, "downloaded": 4194304,
-            "uploaded": 0, "connected_ms": 52000}]}
+            "uploaded": 0, "connected_ms": 52000, "delivery_ms": 210,
+            "unanswered_timeouts": 0}]}
 ```
 
 | Field | Meaning |
@@ -288,6 +289,8 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | `download_rate`, `upload_rate` | Bytes per second over the last few seconds, sampled once a second. A peer that just connected shows `0` until its second sample. |
 | `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
 | `connected_ms` | How long the connection has been open. |
+| `delivery_ms` | Exponentially weighted moving average of clean, unhedged piece request-to-completion time in milliseconds, or `null` before this peer has completed one. |
+| `unanswered_timeouts` | Consecutive request timeouts recorded against this peer without a new chunk; resets to `0` as soon as it delivers a fresh chunk. |
 
 The list covers the peers the stream downloads from. Peers that only download from Outpace
 through the seeding listener are not listed; `peers_served` on `/status` counts reciprocal

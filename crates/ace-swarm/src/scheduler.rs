@@ -151,7 +151,8 @@ impl ActivePeers {
 
     /// One clean, unhedged completion of a whole piece. Equal-sized live pieces make
     /// request-to-completion time a useful proxy for both latency and delivery rate.
-    pub(crate) fn note_delivery(&mut self, id: u64, piece: u64, elapsed: Duration) {
+    /// Returns the updated EWMA delivery time in milliseconds when a sample was recorded.
+    pub(crate) fn note_delivery(&mut self, id: u64, piece: u64, elapsed: Duration) -> Option<u16> {
         // A timed-out owner may still have a copy in flight after reassignment.
         // Its late reply cannot be timed against the replacement's request.
         if self
@@ -159,7 +160,7 @@ impl ActivePeers {
             .iter()
             .any(|(&other, peer)| other != id && peer.in_flight.contains(&piece))
         {
-            return;
+            return None;
         }
         if let Some(peer) = self.peers.get_mut(&id) {
             if peer.in_flight.contains(&piece) {
@@ -169,8 +170,10 @@ impl ActivePeers {
                 } else {
                     (peer.delivery_ms * 3 + sample) / 4
                 };
+                return Some(peer.delivery_ms);
             }
         }
+        None
     }
 
     /// Keep the half-timeout for an unmeasured pool. When a measured backup is fast
