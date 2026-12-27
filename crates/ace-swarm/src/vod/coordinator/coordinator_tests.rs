@@ -960,7 +960,8 @@ fn piece_window_bounds_memory_for_large_pieces_and_scales_with_concurrency() {
     // 2 workers keep the 4-piece window (matches stalled_frontier_bounds_window).
     assert_eq!(piece_window(32, 2), 4);
     assert_eq!(piece_window(1024 * 1024, 2), 4);
-    // 4 workers double the window to 8 for <= 2 MiB pieces while bounding >= 4 MiB pieces to <= 16 MiB.
+    // 4 workers double the window to 8 for <= 2 MiB pieces while targeting a 16 MiB window
+    // budget down to the 2-piece floor for >= 8 MiB pieces.
     assert_eq!(piece_window(256 * 1024, 4), 8);
     assert_eq!(piece_window(2 * 1024 * 1024, 4), 8);
     assert_eq!(piece_window(4 * 1024 * 1024, 4), 4);
@@ -980,11 +981,13 @@ async fn stalled_cursor_peer_is_hedged_by_idle_peer_and_loser_receives_cancel() 
     let bf1 = full_bitfield(10);
     let cancel_seen = Arc::new(AtomicUsize::new(0));
     let cancel_seen_srv = cancel_seen.clone();
+    let (peer0_req_tx, peer0_req_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Peer 0: accepts handshake/unchoke, stalls indefinitely on piece 0, and records Cancel frames.
     let (l0, addr0) = bind_loopback().await;
     let info0 = info.clone();
     let p0 = tokio::spawn(async move {
+        let mut peer0_req_tx = Some(peer0_req_tx);
         let Ok((mut socket, _)) = l0.accept().await else {
             return;
         };
@@ -998,6 +1001,12 @@ async fn stalled_cursor_peer_is_hedged_by_idle_peer_and_loser_receives_cancel() 
         loop {
             loop {
                 match PeerMessage::decode(&buf) {
+                    Ok(Some((PeerMessage::Request { index: 0, .. }, used))) => {
+                        buf.drain(..used);
+                        if let Some(tx) = peer0_req_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     Ok(Some((PeerMessage::Cancel { index: 0, .. }, used))) => {
                         buf.drain(..used);
                         cancel_seen_srv.fetch_add(1, Ordering::SeqCst);
@@ -1016,7 +1025,8 @@ async fn stalled_cursor_peer_is_hedged_by_idle_peer_and_loser_receives_cancel() 
         }
     });
 
-    // Peer 1: fast healthy seeder for all pieces, slightly delayed handshake so Peer 0 takes piece 0 first.
+    // Peer 1: fast healthy seeder for all pieces; waits until Peer 0 has received a piece 0
+    // request before announcing its bitfield/unchoke so piece 0 ownership is deterministic.
     let (l1, addr1) = bind_loopback().await;
     let info1 = info.clone();
     let content1 = content.clone();
@@ -1024,10 +1034,10 @@ async fn stalled_cursor_peer_is_hedged_by_idle_peer_and_loser_receives_cancel() 
         let Ok((mut socket, _)) = l1.accept().await else {
             return;
         };
-        tokio::time::sleep(Duration::from_millis(25)).await;
         if !answer_handshake(&mut socket, info1.infohash, [2u8; 20]).await {
             return;
         }
+        let _ = peer0_req_rx.await;
         let _ = socket.write_all(&PeerMessage::Bitfield(bf1).encode()).await;
         let _ = socket.write_all(&PeerMessage::Unchoke.encode()).await;
         let mut buf = Vec::new();

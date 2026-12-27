@@ -17,9 +17,9 @@ use tokio::{
     time::Instant,
 };
 
-/// Maximum in-flight piece window memory budget (16 MiB). Smaller pieces scale up to
-/// `MAX_WINDOW` for multi-peer pipelining while 8-16 MiB pieces clamp down to keep peak RAM
-/// within the memory envelope.
+/// Target in-flight piece window byte budget (16 MiB). Smaller pieces scale up to
+/// `MAX_WINDOW` for multi-peer pipelining while large pieces clamp down to the `MIN_WINDOW`
+/// two-piece floor (so 16 MiB pieces keep two credits in flight rather than dropping to one).
 const MAX_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const MIN_WINDOW: u64 = 2;
 const MAX_WINDOW: u64 = 8;
@@ -103,7 +103,9 @@ enum Failure {
 struct Completion {
     worker: u64,
     job: Job,
-    bytes: Bytes,
+    /// `Some(bytes)` when the piece verified; `None` when a `Cancel` completed and the worker is
+    /// idle again.
+    bytes: Option<Bytes>,
 }
 struct Worker {
     address: usize,
@@ -368,27 +370,29 @@ pub(super) async fn download_with_network_policy(
                     if worker.job.is_some_and(|job| job.piece == completion.job.piece && job.generation == completion.job.generation) {
                         worker.job = None;
                         let mut losers = Vec::new();
-                        if let Some(credit) = credits.get_mut(&completion.job.piece) {
-                            if credit.owners.contains(&completion.worker) && credit.bytes.is_none() {
-                                credit.bytes = Some(completion.bytes);
-                                losers.extend(
-                                    credit
-                                        .owners
-                                        .drain(..)
-                                        .filter(|&owner_id| owner_id != completion.worker),
-                                );
+                        if let Some(bytes) = completion.bytes {
+                            if let Some(credit) = credits.get_mut(&completion.job.piece) {
+                                if credit.owners.contains(&completion.worker) && credit.bytes.is_none() {
+                                    credit.bytes = Some(bytes);
+                                    losers.extend(
+                                        credit
+                                            .owners
+                                            .drain(..)
+                                            .filter(|&owner_id| owner_id != completion.worker),
+                                    );
+                                }
                             }
                         }
                         for loser_id in losers {
                             if let Some(loser) = workers.get_mut(&loser_id) {
                                 if let Some(loser_job) = loser.job {
-                                    if loser_job.piece == completion.job.piece
-                                        && loser
+                                    if loser_job.piece == completion.job.piece {
+                                        // Keep `loser.job` recorded until the worker acknowledges
+                                        // the cancel via `Completion { bytes: None }` so any
+                                        // in-flight write error is not misattributed to `cursor`.
+                                        let _ = loser
                                             .commands
-                                            .try_send(WorkerCommand::Cancel(loser_job.generation))
-                                            .is_ok()
-                                    {
-                                        loser.job = None;
+                                            .try_send(WorkerCommand::Cancel(loser_job.generation));
                                     }
                                 }
                             }
@@ -480,7 +484,7 @@ async fn run_worker(
                     // A cancel for an already-completed job is a harmless race; stay idle.
                     WorkerCommand::Cancel(_) => continue,
                 };
-                if let Some(bytes) = fetch_piece_cancellable(
+                let bytes = fetch_piece_cancellable(
                     &mut session,
                     &info,
                     job,
@@ -488,13 +492,15 @@ async fn run_worker(
                     timeouts,
                     Some(&mut commands),
                 )
-                .await?
-                {
-                    results
-                        .send(Completion { worker: id, job, bytes })
-                        .await
-                        .map_err(|_| Failure::Peer)?;
-                }
+                .await?;
+                results
+                    .send(Completion {
+                        worker: id,
+                        job,
+                        bytes,
+                    })
+                    .await
+                    .map_err(|_| Failure::Peer)?;
                 idle_deadline = Instant::now() + timeouts.unchoke;
             }
             message = tokio::time::timeout_at(idle_deadline, session.read_message()) => {
