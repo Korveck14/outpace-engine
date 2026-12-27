@@ -1840,6 +1840,7 @@ impl StreamManager {
                             && session.support_pin_count() == 0
                             && !active_hls.contains(*key)
                             && !pending_hls.contains(*key)
+                            && (session.source_ended() || session.idle_for(now) >= self.grace)
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -1903,7 +1904,9 @@ impl StreamManager {
                 let Some(manager) = manager.upgrade() else {
                     break;
                 };
-                let retired = manager.retire_idle_at(Instant::now()).await;
+                let retired = manager
+                    .retire_idle_at(tokio::time::Instant::now().into_std())
+                    .await;
                 drop(manager);
                 // A cleanup that never confirms must not stop later sweeps. Giving up the wait
                 // abandons nothing: completions are recorded and owned by the coordinator, and

@@ -442,7 +442,8 @@ impl StreamManager {
     /// Run one idle sweep now, as the reaper would after its grace period.
     #[cfg(test)]
     pub(crate) async fn sweep_idle_for_test(&self) {
-        self.reap_idle_at(Instant::now()).await;
+        self.reap_idle_at(Instant::now() + self.grace + Duration::from_secs(1))
+            .await;
     }
 }
 

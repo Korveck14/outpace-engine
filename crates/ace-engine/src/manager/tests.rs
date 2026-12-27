@@ -1185,7 +1185,12 @@ async fn support_release_preserves_actual_viewer() {
     assert!(manager.get("blocking", "fast").await.is_some());
     assert_eq!(manager.admission_status().0, 1);
     drop(viewer);
+    // Within grace, the idle session stays warm for quick zaps/reconnects.
     manager.reap_idle_at(Instant::now()).await;
+    assert_eq!(manager.admission_status().0, 1);
+    manager
+        .reap_idle_at(Instant::now() + manager.grace + Duration::from_secs(1))
+        .await;
     assert_eq!(manager.admission_status().0, 0);
     assert!(manager.shutdown().await);
 }
@@ -1807,7 +1812,8 @@ async fn aborted_hls_start_does_not_leave_the_key_permanently_pending() {
     release.notify_one();
     let pkg = replacement.await.unwrap().unwrap();
     pkg.set_last_access_for_test(Instant::now() - m.grace - Duration::from_secs(1));
-    m.reap_idle_at(Instant::now()).await;
+    m.reap_idle_at(Instant::now() + m.grace + Duration::from_secs(1))
+        .await;
 
     assert!(m.get("blocking", "aborted").await.is_none());
     assert!(m.get_hls("blocking", "aborted").await.is_none());
@@ -1970,6 +1976,12 @@ async fn compatibility_hls_is_retained_only_by_returned_pin() {
 
     drop(pin);
     m.reap_idle_at(Instant::now()).await;
+    assert!(
+        m.get("test", "compatibility-only-hls").await.is_some(),
+        "session must survive within idle grace after last viewer drops"
+    );
+    m.reap_idle_at(Instant::now() + m.grace + Duration::from_secs(1))
+        .await;
 
     assert!(m.get("test", "compatibility-only-hls").await.is_none());
     assert!(m.get_hls("test", "compatibility-only-hls").await.is_none());
@@ -1998,7 +2010,8 @@ async fn reap_returns_while_compatibility_hls_is_pending_then_observes_pin() {
     assert!(m.get_hls("blocking", "compatibility").await.is_some());
 
     drop(pin);
-    m.reap_idle_at(Instant::now()).await;
+    m.reap_idle_at(Instant::now() + m.grace + Duration::from_secs(1))
+        .await;
     assert!(m.get("blocking", "compatibility").await.is_none());
     assert!(m.get_hls("blocking", "compatibility").await.is_none());
 }
