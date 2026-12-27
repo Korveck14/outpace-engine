@@ -148,6 +148,7 @@ async fn fetch_piece_keeps_at_most_eight_requests_outstanding_and_requests_short
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let server_info = info.clone();
     let server_task = tokio::spawn(async move {
@@ -310,6 +311,7 @@ async fn conflicting_partial_overlap_fails_piece_hash_verification() {
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let fetch = tokio::spawn(async move {
         fetch_piece(
@@ -367,14 +369,19 @@ async fn cancelling_production_request_writer_drops_backpressured_session() {
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let write = tokio::spawn(async move {
         assemble_piece(
             &mut session,
             &info,
-            0,
+            Job {
+                piece: 0,
+                generation: 0,
+            },
             &state,
             test_timeouts(Duration::from_secs(10)),
+            None,
         )
         .await
     });
@@ -419,6 +426,7 @@ async fn duplicate_bytes_and_choke_chatter_do_not_extend_progress_deadline() {
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let task_info = info.clone();
     let task_state = state;
@@ -499,6 +507,7 @@ async fn choke_then_unchoke_rerequests_unreceived_blocks_and_finishes_piece() {
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let task_info = info.clone();
     let fetch = tokio::spawn(async move {
@@ -614,6 +623,7 @@ async fn fetch_piece_absolute_deadline_stops_unique_byte_dribble_at_120_seconds(
     let state = Mutex::new(Availability {
         unchoked: true,
         bits: None,
+        ..Availability::default()
     });
     let task_info = info.clone();
     let task_state = state;
@@ -943,4 +953,277 @@ async fn dropping_backpressured_consumer_joins_worker_and_closes_session() {
     .expect("owned worker shutdown closes its socket before returning");
     assert!(maximum.load(Ordering::SeqCst) <= 4);
     drop(peer);
+}
+
+#[test]
+fn piece_window_bounds_memory_for_large_pieces_and_scales_with_concurrency() {
+    // 2 workers keep the 4-piece window (matches stalled_frontier_bounds_window).
+    assert_eq!(piece_window(32, 2), 4);
+    assert_eq!(piece_window(1024 * 1024, 2), 4);
+    // 4 workers double the window to 8 for <= 2 MiB pieces while bounding >= 4 MiB pieces to <= 16 MiB.
+    assert_eq!(piece_window(256 * 1024, 4), 8);
+    assert_eq!(piece_window(2 * 1024 * 1024, 4), 8);
+    assert_eq!(piece_window(4 * 1024 * 1024, 4), 4);
+    assert_eq!(piece_window(8 * 1024 * 1024, 4), 2);
+    assert_eq!(piece_window(16 * 1024 * 1024, 4), 2);
+}
+
+#[tokio::test]
+async fn stalled_cursor_peer_is_hedged_by_idle_peer_and_loser_receives_cancel() {
+    use crate::vod::test_support::full_bitfield;
+
+    // 10 pieces (> max piece_window of 8) so pieces 8..10 remain pending while cursor=0
+    // is blocked on Peer 0; once Peer 1 hedges and completes piece 0, pieces 8..10 keep
+    // the coordinator alive briefly while Peer 0 flushes PeerMessage::Cancel.
+    let (content, info) = vod_content([0x99; 20], 64, 32, 640);
+    let bf0 = vec![0x80u8, 0x00]; // Peer 0 has only piece 0
+    let bf1 = full_bitfield(10);
+    let cancel_seen = Arc::new(AtomicUsize::new(0));
+    let cancel_seen_srv = cancel_seen.clone();
+
+    // Peer 0: accepts handshake/unchoke, stalls indefinitely on piece 0, and records Cancel frames.
+    let (l0, addr0) = bind_loopback().await;
+    let info0 = info.clone();
+    let p0 = tokio::spawn(async move {
+        let Ok((mut socket, _)) = l0.accept().await else {
+            return;
+        };
+        if !answer_handshake(&mut socket, info0.infohash, [1u8; 20]).await {
+            return;
+        }
+        let _ = socket.write_all(&PeerMessage::Bitfield(bf0).encode()).await;
+        let _ = socket.write_all(&PeerMessage::Unchoke.encode()).await;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            loop {
+                match PeerMessage::decode(&buf) {
+                    Ok(Some((PeerMessage::Cancel { index: 0, .. }, used))) => {
+                        buf.drain(..used);
+                        cancel_seen_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(Some((_, used))) => {
+                        buf.drain(..used);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            match socket.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    });
+
+    // Peer 1: fast healthy seeder for all pieces, slightly delayed handshake so Peer 0 takes piece 0 first.
+    let (l1, addr1) = bind_loopback().await;
+    let info1 = info.clone();
+    let content1 = content.clone();
+    let p1 = tokio::spawn(async move {
+        let Ok((mut socket, _)) = l1.accept().await else {
+            return;
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if !answer_handshake(&mut socket, info1.infohash, [2u8; 20]).await {
+            return;
+        }
+        let _ = socket.write_all(&PeerMessage::Bitfield(bf1).encode()).await;
+        let _ = socket.write_all(&PeerMessage::Unchoke.encode()).await;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            loop {
+                match PeerMessage::decode(&buf) {
+                    Ok(Some((
+                        PeerMessage::Request {
+                            index,
+                            begin,
+                            length,
+                        },
+                        used,
+                    ))) => {
+                        buf.drain(..used);
+                        if index == 8 {
+                            // Keep the download alive briefly after piece 0 completes so the
+                            // losing worker is not torn down before flushing its Cancel frame.
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        let start = index as usize * info1.piece_length as usize + begin as usize;
+                        let end = start + length as usize;
+                        let resp = PeerMessage::Piece {
+                            index,
+                            begin,
+                            block: content1[start..end].to_vec(),
+                        };
+                        if socket.write_all(&resp.encode()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Some((_, used))) => {
+                        buf.drain(..used);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            match socket.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    });
+
+    // block_progress = 240ms -> hedge_delay = 120ms (well below the 2s test budget).
+    let timeouts = VodTimeouts {
+        block_progress: Duration::from_millis(240),
+        ..uniform_timeouts(Duration::from_secs(2))
+    };
+    let (tx, mut rx) = mpsc::channel(4);
+    let started = std::time::Instant::now();
+    let download = tokio::spawn(download_vod_pieces_with_policy(
+        info,
+        vec![addr0, addr1],
+        tx,
+        0,
+        10,
+        timeouts,
+        2,
+    ));
+    let mut got = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        got.extend_from_slice(&chunk);
+    }
+    download.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(got, content);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "hedge must finish well before full timeout, took {elapsed:?}"
+    );
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while cancel_seen.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("losing straggler peer should receive PeerMessage::Cancel");
+    p0.abort();
+    p1.abort();
+}
+
+#[tokio::test]
+#[ignore = "bounded synthetic VOD throughput benchmark; run explicitly in release mode"]
+async fn vod_pipeline_throughput_measurement() {
+    use crate::vod::test_support::full_bitfield;
+
+    const PIECE_LEN: u64 = 1024 * 1024;
+    const CHUNK_LEN: u64 = 16 * 1024;
+    const PIECE_COUNT: u64 = 16;
+    const ONE_WAY_DELAY: Duration = Duration::from_millis(5);
+
+    let (content, info) = vod_content([0xab; 20], PIECE_LEN, CHUNK_LEN, PIECE_LEN * PIECE_COUNT);
+    let mut peer_addrs = Vec::new();
+    let mut peer_tasks = Vec::new();
+    for peer_id in 0..4u8 {
+        let (listener, addr) = bind_loopback().await;
+        peer_addrs.push(addr);
+        let content = content.clone();
+        let info = info.clone();
+        peer_tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let content = content.clone();
+                let info = info.clone();
+                tokio::spawn(async move {
+                    if !answer_handshake(&mut socket, info.infohash, [peer_id; 20]).await {
+                        return;
+                    }
+                    let bits = full_bitfield(info.piece_count() as usize);
+                    let _ = socket
+                        .write_all(&PeerMessage::Bitfield(bits).encode())
+                        .await;
+                    let _ = socket.write_all(&PeerMessage::Unchoke.encode()).await;
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let mut queued = Vec::new();
+                        loop {
+                            match PeerMessage::decode(&buf) {
+                                Ok(Some((
+                                    PeerMessage::Request {
+                                        index,
+                                        begin,
+                                        length,
+                                    },
+                                    used,
+                                ))) => {
+                                    buf.drain(..used);
+                                    queued.push((index, begin, length));
+                                }
+                                Ok(Some((_, used))) => {
+                                    buf.drain(..used);
+                                }
+                                Ok(None) => break,
+                                Err(_) => return,
+                            }
+                        }
+                        if !queued.is_empty() {
+                            tokio::time::sleep(ONE_WAY_DELAY).await;
+                            for (index, begin, length) in queued {
+                                let start = (u64::from(index) * info.piece_length
+                                    + u64::from(begin))
+                                    as usize;
+                                let end = start + length as usize;
+                                let resp = PeerMessage::Piece {
+                                    index,
+                                    begin,
+                                    block: content[start..end].to_vec(),
+                                };
+                                if socket.write_all(&resp.encode()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    for trial in 0..=3 {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+        let start = std::time::Instant::now();
+        let dl = tokio::spawn(download_vod_pieces_with_policy(
+            info.clone(),
+            peer_addrs.clone(),
+            tx,
+            0,
+            PIECE_COUNT,
+            uniform_timeouts(Duration::from_secs(10)),
+            4,
+        ));
+        let mut total = 0usize;
+        while let Some(chunk) = rx.recv().await {
+            total += chunk.len();
+        }
+        dl.await.unwrap().unwrap();
+        assert_eq!(total, content.len());
+        let seconds = start.elapsed().as_secs_f64();
+        if trial != 0 {
+            let mib_s = (total as f64 / (1024.0 * 1024.0)) / seconds;
+            println!(
+                "{{\"trial\":{trial},\"bytes\":{total},\"seconds\":{seconds:.6},\"mib_per_sec\":{mib_s:.2}}}"
+            );
+        }
+    }
+    for task in peer_tasks {
+        task.abort();
+    }
 }
