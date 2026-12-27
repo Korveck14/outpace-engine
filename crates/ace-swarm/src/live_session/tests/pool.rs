@@ -3882,14 +3882,54 @@ async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
     c.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
     c.reasm.add_block(7, 2 * 16_384, &[0xbb; 16_384]).unwrap();
 
-    // Base hedge delay is 500 ms; with 2/4 chunks filled (>= 50%), pace-aware delay doubles to 1000 ms.
+    // Base hedge delay is 750 ms (default timeout/2); with 2/4 chunks filled (>= 50%),
+    // pace-aware delay doubles (capped at timeout - 100 ms = 1400 ms).
     let started = c.requested_at[&7];
     let timeout = policy.request_timeout();
     let base = c.active_peers.hedge_delay(7, &c.scheduler, timeout);
-    let effective = c.effective_cursor_hedge_delay(7, timeout);
+    let effective = c.effective_cursor_hedge_delay(7, started, started, timeout);
     assert!(
         effective > base,
         "half-filled cursor piece should double hedge delay ({effective:?} vs {base:?})"
+    );
+    // A follow-up hedge after an initial hedge (with a measured fast backup giving base < timeout/2)
+    // must cap the doubled delay against the remaining request lifetime (`started + timeout - 100 ms`),
+    // so it is postponed without being suppressed.
+    let mut measured_info = info();
+    measured_info.piece_length = 4 * 16_384;
+    measured_info.chunk_length = 16_384;
+    let (mut measured, _) = Continuity::fresh(&measured_info, 7, 8, 1, policy);
+    measured.register_active_peer(1, addr1, live_pos(7, 9));
+    measured.register_active_peer(2, addr2, live_pos(7, 9));
+    measured.set_peer_unchoked(1, true);
+    measured.set_peer_unchoked(2, true);
+    // Record 250 ms delivery samples on both peers so `hedge_delay` returns 500 ms (< timeout / 2).
+    assert!(measured.active_peers.claim(1, 9, &mut measured.scheduler));
+    measured
+        .active_peers
+        .note_delivery(1, 9, Duration::from_millis(250));
+    measured.active_peers.complete_everywhere(9);
+    assert!(measured.active_peers.claim(2, 8, &mut measured.scheduler));
+    measured
+        .active_peers
+        .note_delivery(2, 8, Duration::from_millis(250));
+    measured.active_peers.complete_everywhere(8);
+    assert!(measured.active_peers.claim(1, 7, &mut measured.scheduler));
+    measured.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
+    measured
+        .reasm
+        .add_block(7, 16_384, &[0xbb; 16_384])
+        .unwrap();
+    let measured_base = measured
+        .active_peers
+        .hedge_delay(7, &measured.scheduler, timeout);
+    assert_eq!(measured_base, Duration::from_millis(500));
+    let followup_base = started + Duration::from_millis(750);
+    let followup_delay = measured.effective_cursor_hedge_delay(7, started, followup_base, timeout);
+    assert_eq!(
+        followup_delay,
+        Duration::from_millis(650),
+        "follow-up hedge delay from +750ms must cap at started + timeout - 100ms (650ms)"
     );
     // At base delay, hedge must NOT fire yet.
     retransmit_stalled_requests(&mut peers, &mut c, 4, (started + base).0).await;

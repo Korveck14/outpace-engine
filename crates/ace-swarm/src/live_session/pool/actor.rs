@@ -51,7 +51,16 @@ type ConnectCompletion =
 
 enum PieceOutcome {
     Skip,
-    Progress { activity: bool, output: bool },
+    Progress {
+        activity: bool,
+        output: bool,
+        completed: bool,
+    },
+}
+
+enum PeerEventOutcome {
+    Continue { scan_requests: bool },
+    End(FollowEnd),
 }
 
 enum WakeOutcome {
@@ -188,6 +197,8 @@ impl PoolActor<'_> {
         self.continuity.output_budget(Instant::now());
         self.observed_capacity = (self.peers.len(), self.learned_pending.len());
         self.observed_retry = Instant::now();
+        let mut scan_requests = true;
+        let mut last_request_scan = Instant::now();
         loop {
             #[cfg(test)]
             output_schedules::turn();
@@ -205,6 +216,7 @@ impl PoolActor<'_> {
             self.cancel_probe_for_vacancy();
             let completed =
                 std::future::poll_fn(|cx| std::task::Poll::Ready(self.poll_activation(cx))).await;
+            let activation_completed = completed.is_some();
             if let Some(result) = completed {
                 self.finish_activation(result).await;
             }
@@ -310,11 +322,24 @@ impl PoolActor<'_> {
             .await;
             record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
             // Workers can drain command slots without an incoming event or a
-            // retransmit change. Reconsider deferred requests on every timed turn.
-            let newly_lost =
-                advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
-                    .await;
-            record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+            // retransmit change. Reconsider deferred requests on scheduling changes
+            // or timed sweeps, skipping redundant scans after ordinary non-completing chunks.
+            if scan_requests
+                || activation_completed
+                || ready
+                || output_completed
+                || released_failed_slot
+                || capacity_released
+                || now.duration_since(last_request_scan)
+                    >= self.live_recovery.request_check_interval()
+            {
+                let newly_lost =
+                    advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
+                        .await;
+                record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                last_request_scan = now;
+            }
+            scan_requests = true;
             self.release_departed_inbound();
             self.retire_lone_inbound();
             if self.initial_connects.is_some() && self.continuity.startup_deadline.is_none() {
@@ -447,8 +472,13 @@ impl PoolActor<'_> {
                 WakeOutcome::End(end) => return end,
             };
 
-            if let Some(end) = self.on_peer_event(event).await {
-                return end;
+            match self.on_peer_event(event).await {
+                PeerEventOutcome::Continue {
+                    scan_requests: scan,
+                } => {
+                    scan_requests = scan;
+                }
+                PeerEventOutcome::End(end) => return end,
             }
         }
     }
@@ -1046,7 +1076,7 @@ impl PoolActor<'_> {
         self.admit_deferred_initial().await;
     }
 
-    async fn on_peer_event(&mut self, event: PeerEvent) -> Option<FollowEnd> {
+    async fn on_peer_event(&mut self, event: PeerEvent) -> PeerEventOutcome {
         let (peer_id, addr, msg) = match event {
             PeerEvent::Lost {
                 peer_id, reason, ..
@@ -1067,9 +1097,11 @@ impl PoolActor<'_> {
                 .await
                     && !self.has_work_without_peers()
                 {
-                    return Some(FollowEnd::PeerLost(self.loss_count));
+                    return PeerEventOutcome::End(FollowEnd::PeerLost(self.loss_count));
                 }
-                return None;
+                return PeerEventOutcome::Continue {
+                    scan_requests: true,
+                };
             }
             PeerEvent::Message { peer_id, addr, msg } => (peer_id, addr, msg),
         };
@@ -1173,9 +1205,10 @@ impl PoolActor<'_> {
         peer_id: u64,
         addr: SocketAddrV4,
         msg: PeerMessage,
-    ) -> Option<FollowEnd> {
+    ) -> PeerEventOutcome {
         let mut made_activity = false;
         let mut made_output = false;
+        let mut scan_requests = true;
         let bounds = match &msg {
             PeerMessage::Unknown { id: 10, .. } => None,
             PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } => {
@@ -1237,10 +1270,19 @@ impl PoolActor<'_> {
                 record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
             }
             m @ PeerMessage::Piece { .. } => match self.on_piece(peer_id, addr, m).await {
-                PieceOutcome::Skip => return None,
-                PieceOutcome::Progress { activity, output } => {
+                PieceOutcome::Skip => {
+                    return PeerEventOutcome::Continue {
+                        scan_requests: false,
+                    };
+                }
+                PieceOutcome::Progress {
+                    activity,
+                    output,
+                    completed,
+                } => {
                     made_activity = activity;
                     made_output = output;
+                    scan_requests = completed || output;
                 }
             },
             PeerMessage::Interested => self.on_interested(peer_id).await,
@@ -1310,7 +1352,7 @@ impl PoolActor<'_> {
             _ => {}
         }
         if self.peers.is_empty() && !self.has_work_without_peers() {
-            return Some(FollowEnd::PeerLost(self.loss_count));
+            return PeerEventOutcome::End(FollowEnd::PeerLost(self.loss_count));
         }
         if should_refresh_stale_deadline(self.continuity.emitted, made_output, made_activity) {
             self.continuity.last_progress = self.continuity.output_clock.now(Instant::now());
@@ -1324,11 +1366,12 @@ impl PoolActor<'_> {
             // eviction-skip timer so it only fires when the cursor is genuinely stuck.
             self.continuity.next_needed_since = self.continuity.output_clock.now(Instant::now());
         }
-        None
+        PeerEventOutcome::Continue { scan_requests }
     }
     async fn on_piece(&mut self, peer_id: u64, addr: SocketAddrV4, m: PeerMessage) -> PieceOutcome {
         let mut made_activity = false;
         let made_output = false;
+        let mut piece_completed = false;
 
         if let Some(lc) = LiveChunk::borrow_from_message(&m) {
             let received_at = self.continuity.output_clock.now(Instant::now());
@@ -1486,6 +1529,7 @@ impl PoolActor<'_> {
             }
             self.start_publication();
             if piece_done {
+                piece_completed = true;
                 let newly_lost =
                     advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
                         .await;
@@ -1495,6 +1539,7 @@ impl PoolActor<'_> {
         PieceOutcome::Progress {
             activity: made_activity,
             output: made_output,
+            completed: piece_completed,
         }
     }
     /// A completed piece failed its source signature (#561). The piece goes solo, so

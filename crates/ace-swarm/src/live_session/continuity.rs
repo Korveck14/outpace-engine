@@ -515,19 +515,29 @@ impl Continuity {
         }
     }
 
-    /// Effective delay before hedging the cursor piece: when at least half of a multi-chunk
-    /// piece has already arrived (`filled >= 2 && filled * 2 >= chunks_per_piece`), double the
-    /// delay (capped below `timeout`) so actively streaming pieces do not trigger premature
-    /// duplicate traffic.
-    pub(super) fn effective_cursor_hedge_delay(&self, piece: u64, timeout: Duration) -> Duration {
+    /// Effective delay before hedging the cursor piece: when at least two chunks and at least
+    /// half of a multi-chunk piece have already arrived (`filled >= 2 && filled * 2 >= chunks`),
+    /// double the delay (bounded by the remaining lifetime from `hedge_base` to
+    /// `started + timeout - 100 ms`, never below `base`) so actively streaming pieces do not
+    /// trigger premature duplicate traffic without suppressing follow-up hedges before request
+    /// timeout. Requiring `filled >= 2` keeps 2-chunk pieces on the base hedge delay when only a
+    /// single chunk has landed.
+    pub(super) fn effective_cursor_hedge_delay(
+        &self,
+        piece: u64,
+        started: EffectiveInstant,
+        hedge_base: EffectiveInstant,
+        timeout: Duration,
+    ) -> Duration {
         let base = self
             .active_peers
             .hedge_delay(piece, &self.scheduler, timeout);
         let filled = self.reasm.partial_blocks(piece);
         let chunks = usize::from(self.chunks_per_piece);
         if filled >= 2 && chunks >= 2 && filled.saturating_mul(2) >= chunks {
-            let cap = timeout.saturating_sub(Duration::from_millis(100));
-            base.saturating_mul(2).min(cap).max(base)
+            let remaining_cap = (started + timeout.saturating_sub(Duration::from_millis(100)))
+                .duration_since(hedge_base);
+            base.saturating_mul(2).min(remaining_cap).max(base)
         } else {
             base
         }
@@ -538,7 +548,8 @@ impl Continuity {
     pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
         let (piece, started, hedge_base) = self.cursor_hedge_request()?;
         let timeout = self.live_recovery.request_timeout();
-        let deadline = hedge_base + self.effective_cursor_hedge_delay(piece, timeout);
+        let deadline =
+            hedge_base + self.effective_cursor_hedge_delay(piece, started, hedge_base, timeout);
         if deadline >= started + timeout {
             return None;
         }

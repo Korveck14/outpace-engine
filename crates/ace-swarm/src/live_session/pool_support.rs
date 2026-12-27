@@ -679,7 +679,8 @@ fn hedge_cursor_request(
     };
     let timeout = continuity.live_recovery.request_timeout();
     if now.duration_since(started) >= timeout
-        || now.duration_since(hedge_base) < continuity.effective_cursor_hedge_delay(piece, timeout)
+        || now.duration_since(hedge_base)
+            < continuity.effective_cursor_hedge_delay(piece, started, hedge_base, timeout)
     {
         return;
     }
