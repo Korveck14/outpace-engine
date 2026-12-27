@@ -374,7 +374,7 @@ The log keeps saying:
 
 ```text
 [reachability] externally reachable: no (0 inbound peer(s) ...)
-[reachability] HINT: after 10 minutes, no inbound peers or yourip observations; check advertised peer TCP port 8621 ...
+[reachability] HINT: after 10 minutes, no inbound peers; check advertised peer TCP port 8621 ...
 ```
 
 Work through these:

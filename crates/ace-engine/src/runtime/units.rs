@@ -211,6 +211,7 @@ impl ListenerUnits {
     pub(super) async fn start_peer(&self, config: &Config) -> io::Result<()> {
         let mut running = self.running.lock().await;
         if !config.enable_inbound {
+            ace_swarm::engine_profile::set_listen_port(0);
             return Ok(());
         }
         let listener = TcpListener::bind(config.peer_listen).await?;
@@ -727,7 +728,7 @@ impl Running {
         match &self.inbound {
             Some(inbound) => crate::alog!("[inbound] listening on {}", inbound.bound),
             None => {
-                ace_swarm::engine_profile::set_listen_port(config.peer_listen.port());
+                ace_swarm::engine_profile::set_listen_port(0);
                 self.shared.reachability.send_replace(None);
                 crate::alog!("[inbound] stopped");
             }
@@ -812,6 +813,7 @@ impl Running {
             return;
         };
         let port = inbound.bound.port();
+        ace_swarm::engine_profile::set_listen_port(port);
         self.announce(Some(port));
         self.shared.broadcasts.announce_waiting().await;
         let handle = config.enable_port_mapping.then(|| {
