@@ -865,30 +865,29 @@ fn parse_proc_net_route_gateway(contents: &str) -> Option<Ipv4Addr> {
 }
 
 /// Best-effort default route discovery for the NAT-PMP path: returns `(local_ip, gateway_ip)`.
-/// On Linux this reads the actual default-route gateway from `/proc/net/route`; if absent or
-/// lacking a gateway (e.g. a point-to-point tunnel), it falls back to `.1` of the local IPv4
-/// /24. Returns `None` for IPv6-only hosts (NAT-PMP is IPv4-oriented here).
+/// On Linux this reads the actual default-route gateway from `/proc/net/route` and queries the
+/// kernel for the local IP routed toward that exact gateway so both addresses come from the same
+/// route/interface; if absent or lacking a gateway (e.g. a point-to-point tunnel), it falls back
+/// to `.1` of the local IPv4 /24 toward `8.8.8.8:80`. Returns `None` for IPv6-only hosts
+/// (NAT-PMP is IPv4-oriented here).
 fn default_route() -> Option<(IpAddr, Ipv4Addr)> {
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|contents| parse_proc_net_route_gateway(&contents))
+    {
+        if let Some(local @ IpAddr::V4(_)) = local_ip_toward(IpAddr::V4(gateway)) {
+            return Some((local, gateway));
+        }
+    }
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // A routable public address so the OS picks the default-route interface. No packet is sent.
     socket.connect("8.8.8.8:80").ok()?;
     let local = socket.local_addr().ok()?.ip();
     match local {
         IpAddr::V4(v4) => {
-            #[cfg(target_os = "linux")]
-            let gateway = std::fs::read_to_string("/proc/net/route")
-                .ok()
-                .and_then(|contents| parse_proc_net_route_gateway(&contents))
-                .unwrap_or_else(|| {
-                    let o = v4.octets();
-                    Ipv4Addr::new(o[0], o[1], o[2], 1)
-                });
-            #[cfg(not(target_os = "linux"))]
-            let gateway = {
-                let o = v4.octets();
-                Ipv4Addr::new(o[0], o[1], o[2], 1)
-            };
-            Some((IpAddr::V4(v4), gateway))
+            let o = v4.octets();
+            Some((IpAddr::V4(v4), Ipv4Addr::new(o[0], o[1], o[2], 1)))
         }
         IpAddr::V6(_) => None,
     }

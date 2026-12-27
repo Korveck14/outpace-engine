@@ -362,6 +362,8 @@ impl ListenerUnits {
         }
         let srt = running.stop_srt().await;
         running.mapping.stop().await;
+        ace_swarm::engine_profile::set_listen_port(0);
+        running.announce(None);
         if let Some(inbound) = &mut running.inbound {
             inbound.tasks.shutdown().await;
         }
@@ -714,7 +716,17 @@ impl Running {
         // The old mapping is deleted before another one is asked for: both can use the same
         // external port. Its follower stops first, so it cannot announce a stale port.
         self.mapping.stop().await;
-        if !keep {
+        if keep {
+            if let Some(inbound) = &self.inbound {
+                let port = inbound.bound.port();
+                ace_swarm::engine_profile::set_listen_port(port);
+                self.announce(Some(port));
+            }
+        } else {
+            // Withdraw the old port before draining the retiring listener so remaining
+            // connections never advertise a removed external mapping.
+            ace_swarm::engine_profile::set_listen_port(0);
+            self.announce(None);
             if let Some(mut old) = self.inbound.take() {
                 old.tasks.shutdown().await;
             }

@@ -41,8 +41,12 @@ pub fn set_listen_port(port: u16) {
     LISTEN_PORT.store(port as u32, Ordering::Relaxed);
 }
 
-/// The advertised peer-listener port.
+/// The advertised peer-listener port, or `0` while an active outbound proxy suppresses
+/// self-advertisement (peers cannot dial us through the proxy).
 pub fn listen_port() -> u16 {
+    if crate::proxy::skip_self_announce() {
+        return 0;
+    }
     LISTEN_PORT.load(Ordering::Relaxed) as u16
 }
 
