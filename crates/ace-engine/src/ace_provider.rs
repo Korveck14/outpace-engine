@@ -49,7 +49,6 @@ use crate::provider::{
 use crate::startup_buffer::StartupBufferedSource;
 #[cfg(test)]
 use ace_peer::session::PeerSession;
-use ace_swarm::dht::dht_announce_peer;
 use ace_swarm::discover::{
     announce_seeder, discover_peers, discover_peers_incremental, DiscoveryOptions,
 };

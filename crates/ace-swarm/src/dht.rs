@@ -1444,16 +1444,42 @@ impl AnnounceTargets {
 /// Best-effort and fire-and-forget by nature (DHT is UDP): returns how many `announce_peer`
 /// queries were sent, not a delivery/propagation guarantee.
 pub async fn dht_announce_peer(infohash: &[u8; 20], peer_port: u16, budget: Duration) -> usize {
-    announce_peer_from(item::Nodes::Mainline, infohash, peer_port, budget).await
+    dht_announce_peer_if(infohash, peer_port, budget, || true).await
 }
 
-async fn announce_peer_from(
+/// Like [`dht_announce_peer`], but rechecks `still_current` immediately before sending
+/// `announce_peer` packets after the `get_peers` walk finishes, skipping sends when the
+/// advertised peer port changed or was withdrawn mid-walk (#856).
+pub async fn dht_announce_peer_if<F>(
+    infohash: &[u8; 20],
+    peer_port: u16,
+    budget: Duration,
+    still_current: F,
+) -> usize
+where
+    F: Fn() -> bool,
+{
+    announce_peer_from(
+        item::Nodes::Mainline,
+        infohash,
+        peer_port,
+        budget,
+        still_current,
+    )
+    .await
+}
+
+async fn announce_peer_from<F>(
     start: item::Nodes,
     infohash: &[u8; 20],
     peer_port: u16,
     budget: Duration,
-) -> usize {
-    if crate::proxy::skip_dht() {
+    still_current: F,
+) -> usize
+where
+    F: Fn() -> bool,
+{
+    if crate::proxy::skip_dht() || !still_current() {
         return 0;
     }
     let sock = match UdpSocket::bind("0.0.0.0:0").await {
@@ -1473,13 +1499,16 @@ async fn announce_peer_from(
         |src, resp| targets.note(src, resp).into(),
     )
     .await;
-    if crate::proxy::active().is_some() {
+    if crate::proxy::active().is_some() || !still_current() {
         return 0;
     }
 
     let node_id = session_node_id();
     let mut announced = 0usize;
     for (i, (addr, token)) in targets.closest.values().enumerate() {
+        if !still_current() {
+            break;
+        }
         let txid = (i as u16).to_be_bytes();
         let q = build_announce_peer(&node_id, infohash, peer_port, token, &txid);
         if sock.send_to(&q, SocketAddr::V4(*addr)).await.is_ok() {
@@ -4173,6 +4202,7 @@ mod tests {
             &target,
             8621,
             Duration::from_secs(5),
+            || true,
         )
         .await;
         // The announces are fire-and-forget; give the loopback nodes a moment to read them.
@@ -4404,6 +4434,64 @@ mod tests {
             assert_eq!(cache.fresh_len(now), 1);
             assert_eq!(cache.nodes.lock().unwrap().len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn announce_peer_from_skips_sends_when_port_changes_mid_walk() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seed = v4_addr(&server);
+        let still_current = Arc::new(AtomicBool::new(true));
+        let still_current_srv = still_current.clone();
+        let announce_packets = Arc::new(AtomicUsize::new(0));
+        let announce_packets_srv = announce_packets.clone();
+
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = server.recv_from(&mut buf).await {
+                if let Ok(value) = Bencode::parse(&buf[..n]) {
+                    let q = value.get(b"q").and_then(|v| v.as_bytes());
+                    let t = value.get(b"t").and_then(|v| v.as_bytes()).unwrap_or(b"aa");
+                    if q == Some(b"get_peers") {
+                        // Reply with a valid token, then simulate the runtime withdrawing the
+                        // advertised port before the walk finishes.
+                        let mut reply = Vec::new();
+                        reply.extend_from_slice(b"d1:rd2:id20:");
+                        reply.extend_from_slice(&[0x55; 20]);
+                        reply.extend_from_slice(b"5:token4:tok1e1:t");
+                        reply.extend_from_slice(format!("{}:", t.len()).as_bytes());
+                        reply.extend_from_slice(t);
+                        reply.extend_from_slice(b"1:y1:re");
+                        let _ = server.send_to(&reply, src).await;
+                        still_current_srv.store(false, Ordering::SeqCst);
+                    } else if q == Some(b"announce_peer") {
+                        announce_packets_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let sent = announce_peer_from(
+            item::Nodes::Seeds(vec![seed]),
+            &[0x11; 20],
+            8621,
+            Duration::from_millis(120),
+            || still_current.load(Ordering::SeqCst),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        srv.abort();
+        assert_eq!(
+            sent, 0,
+            "changed port mid-walk must skip announce_peer sends"
+        );
+        assert_eq!(
+            announce_packets.load(Ordering::SeqCst),
+            0,
+            "no announce_peer UDP datagrams may be transmitted for a stale port"
+        );
     }
 }
 

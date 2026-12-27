@@ -1,4 +1,5 @@
 use super::*;
+use crate::ace_provider::announce::announce_infohash_periodically_dynamic_with;
 
 #[tokio::test]
 async fn seeder_announce_never_fires_without_an_inbound_port() {
@@ -121,4 +122,96 @@ async fn resolved_or_disabled_port_is_encoded_in_the_tracker_discovery_announce(
         capture_wire_port(discovery_port(&inbound_disabled.announce_peer_port)).await,
         0
     );
+}
+
+#[tokio::test]
+async fn withdrawing_port_cancels_in_flight_self_announce_round() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let (port_tx, port_rx) = tokio::sync::watch::channel(Some(8621));
+    let started = Arc::new(Notify::new());
+    let completed = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(Notify::new());
+
+    struct DropSignal(Arc<Notify>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let started_cb = started.clone();
+    let completed_cb = completed.clone();
+    let dropped_cb = dropped.clone();
+    let task = tokio::spawn(announce_infohash_periodically_dynamic_with(
+        port_rx,
+        move |port| {
+            let started = started_cb.clone();
+            let completed = completed_cb.clone();
+            let dropped = dropped_cb.clone();
+            async move {
+                assert_eq!(port, 8621);
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending::<()>().await;
+                completed.store(true, Ordering::SeqCst);
+            }
+        },
+    ));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+        .await
+        .expect("announce round should start");
+
+    port_tx.send_replace(None);
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), dropped.notified())
+        .await
+        .expect("withdrawing the port must cancel the in-flight announce round");
+    assert!(!completed.load(Ordering::SeqCst));
+    task.abort();
+}
+
+#[tokio::test]
+async fn replacing_port_cancels_old_round_and_announces_new_port() {
+    use tokio::sync::{Mutex, Notify};
+
+    let (port_tx, port_rx) = tokio::sync::watch::channel(Some(8621));
+    let first_started = Arc::new(Notify::new());
+    let second_seen = Arc::new(Notify::new());
+    let seen_ports = Arc::new(Mutex::new(Vec::new()));
+
+    let first_started_cb = first_started.clone();
+    let second_seen_cb = second_seen.clone();
+    let seen_ports_cb = seen_ports.clone();
+    let task = tokio::spawn(announce_infohash_periodically_dynamic_with(
+        port_rx,
+        move |port| {
+            let first_started = first_started_cb.clone();
+            let second_seen = second_seen_cb.clone();
+            let seen_ports = seen_ports_cb.clone();
+            async move {
+                seen_ports.lock().await.push(port);
+                if port == 8621 {
+                    first_started.notify_one();
+                    std::future::pending::<()>().await;
+                } else {
+                    second_seen.notify_one();
+                }
+            }
+        },
+    ));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), first_started.notified())
+        .await
+        .expect("initial announce round should start");
+
+    port_tx.send_replace(Some(49152));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), second_seen.notified())
+        .await
+        .expect("replacing the port must start a round for the new port");
+    assert_eq!(*seen_ports.lock().await, vec![8621, 49152]);
+    task.abort();
 }
