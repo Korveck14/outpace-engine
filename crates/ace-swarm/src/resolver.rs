@@ -1,7 +1,7 @@
 //! Process-wide bounded native hostname resolution for tracker and DHT discovery.
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,6 +17,12 @@ const PER_SCOPE_QUEUED: usize = QUEUED / 2;
 const SLOW_LOOKUP: Duration = Duration::from_secs(1);
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const MAX_NEGATIVE_ENTRIES: usize = 256;
+/// Positive DNS cache TTL. Avoids repeating blocking `getaddrinfo` syscalls for tracker and DHT
+/// router hostnames across warm zaps and periodic announces.
+const POSITIVE_TTL: Duration = Duration::from_secs(60);
+const MAX_POSITIVE_ENTRIES: usize = 256;
+/// Maximum concurrent callers coalesced onto one in-flight lookup for the same hostname.
+const MAX_COALESCED_WAITERS: usize = 32;
 const MAX_HOST: usize = 256;
 const MAX_ADDRESSES: usize = 16;
 type Operation = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
@@ -25,16 +31,38 @@ struct Request {
     id: u64,
     scope: Option<u64>,
     host: String,
-    reply: Reply,
+    coalesce_key: Option<String>,
+    reply: Option<Reply>,
 }
 struct Running {
     id: u64,
     scope: Option<u64>,
+    coalesce_key: Option<String>,
     started: Instant,
+}
+struct InFlightWaiter {
+    id: u64,
+    port: u16,
+    reply: Reply,
+}
+struct InFlight {
+    had_scoped: bool,
+    waiters: Vec<InFlightWaiter>,
 }
 /// The name in `host:port`. The port plays no part in the lookup.
 fn hostname(host: &str) -> &str {
     host.rsplit_once(':').map_or(host, |(name, _)| name)
+}
+fn canonical_hostname(host: &str) -> String {
+    hostname(host).to_ascii_lowercase()
+}
+fn split_host_port(host: &str) -> Option<(String, u16)> {
+    let (name, port) = host.rsplit_once(':')?;
+    if name.is_empty() || name.starts_with('[') {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    Some((name.to_ascii_lowercase(), port))
 }
 #[derive(Default)]
 struct State {
@@ -43,6 +71,10 @@ struct State {
     next_scope: u64,
     /// The lookups that hold a worker now, at most [`WORKERS`].
     running: Vec<Running>,
+    /// Coalesced waiters for queued or running lookups keyed by lowercased hostname.
+    in_flight: HashMap<String, InFlight>,
+    /// Positive DNS cache keyed by lowercased hostname -> (IPs, expiry).
+    resolved_hosts: HashMap<String, (Vec<IpAddr>, Instant)>,
     /// Tracker hostnames to leave alone, and until when.
     failed_hosts: HashMap<String, Instant>,
     workers: usize,
@@ -53,14 +85,45 @@ struct State {
     peak_queued: usize,
 }
 impl State {
-    fn is_negatively_cached(&mut self, host: &str, now: Instant) -> bool {
-        self.failed_hosts.retain(|_, expires| *expires > now);
-        self.failed_hosts.contains_key(hostname(host))
+    fn cached_ips(&mut self, canonical_host: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        self.resolved_hosts.retain(|_, (_, expires)| *expires > now);
+        self.resolved_hosts
+            .get(canonical_host)
+            .map(|(ips, _)| ips.clone())
     }
-    fn remember_failure(&mut self, host: &str, now: Instant) {
-        let host = hostname(host);
+    fn remember_positive(
+        &mut self,
+        canonical_host: String,
+        ips: Vec<IpAddr>,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if ips.is_empty() || ttl.is_zero() {
+            return;
+        }
+        self.resolved_hosts.retain(|_, (_, expires)| *expires > now);
+        if self.resolved_hosts.len() >= MAX_POSITIVE_ENTRIES
+            && !self.resolved_hosts.contains_key(&canonical_host)
+        {
+            if let Some(oldest) = self
+                .resolved_hosts
+                .iter()
+                .min_by_key(|(_, (_, expires))| *expires)
+                .map(|(key, _)| key.clone())
+            {
+                self.resolved_hosts.remove(&oldest);
+            }
+        }
+        self.resolved_hosts.insert(canonical_host, (ips, now + ttl));
+    }
+    fn is_negatively_cached(&mut self, canonical_host: &str, now: Instant) -> bool {
         self.failed_hosts.retain(|_, expires| *expires > now);
-        if self.failed_hosts.len() >= MAX_NEGATIVE_ENTRIES && !self.failed_hosts.contains_key(host)
+        self.failed_hosts.contains_key(canonical_host)
+    }
+    fn remember_failure(&mut self, canonical_host: &str, now: Instant) {
+        self.failed_hosts.retain(|_, expires| *expires > now);
+        if self.failed_hosts.len() >= MAX_NEGATIVE_ENTRIES
+            && !self.failed_hosts.contains_key(canonical_host)
         {
             if let Some(oldest) = self
                 .failed_hosts
@@ -72,7 +135,35 @@ impl State {
             }
         }
         self.failed_hosts
-            .insert(host.to_owned(), now + NEGATIVE_TTL);
+            .insert(canonical_host.to_owned(), now + NEGATIVE_TTL);
+    }
+    fn prune_dead_queued(&mut self) {
+        let mut idx = 0;
+        while idx < self.queue.len() {
+            let dead = if let Some(key) = &self.queue[idx].coalesce_key {
+                if let Some(entry) = self.in_flight.get_mut(key) {
+                    entry.waiters.retain(|waiter| !waiter.reply.is_closed());
+                    if entry.waiters.is_empty() {
+                        self.in_flight.remove(key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                self.queue[idx]
+                    .reply
+                    .as_ref()
+                    .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+            };
+            if dead {
+                self.queue.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
     fn scope_can_run(&self, scope: Option<u64>) -> bool {
         match scope {
@@ -89,6 +180,7 @@ struct Shared {
     wake: Condvar,
     operation: Arc<Operation>,
     slow_lookup: Duration,
+    positive_ttl: Duration,
 }
 struct Service {
     shared: Arc<Shared>,
@@ -106,21 +198,50 @@ struct QueuedCancellation<'a> {
     id: u64,
     scope: Option<u64>,
     host: &'a str,
+    coalesce_key: Option<String>,
 }
 impl Drop for QueuedCancellation<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
-        state.queue.retain(|request| request.id != self.id);
-        // Still running means that the caller gave up on it. A run also ends early when it has
-        // enough peers, so only a lookup that was already slow says anything about its host.
         let now = Instant::now();
-        let gave_up = self.scope.is_some()
-            && state.running.iter().any(|running| {
-                running.id == self.id
-                    && now.duration_since(running.started) >= self.shared.slow_lookup
-            });
-        if gave_up {
-            state.remember_failure(self.host, now);
+        if let Some(key) = &self.coalesce_key {
+            let mut emptied = false;
+            if let Some(entry) = state.in_flight.get_mut(key) {
+                entry.waiters.retain(|waiter| waiter.id != self.id);
+                emptied = entry.waiters.is_empty();
+            }
+            if emptied {
+                if let Some(pos) = state
+                    .queue
+                    .iter()
+                    .position(|request| request.coalesce_key.as_deref() == Some(key.as_str()))
+                {
+                    state.queue.remove(pos);
+                    state.in_flight.remove(key);
+                    return;
+                }
+            }
+            // Still running means that the caller gave up on it. A run also ends early when it has
+            // enough peers, so only a lookup that was already slow says anything about its host.
+            let gave_up = self.scope.is_some()
+                && state.running.iter().any(|running| {
+                    running.coalesce_key.as_deref() == Some(key.as_str())
+                        && now.duration_since(running.started) >= self.shared.slow_lookup
+                });
+            if gave_up {
+                state.remember_failure(key, now);
+            }
+        } else {
+            state.queue.retain(|request| request.id != self.id);
+            let gave_up = self.scope.is_some()
+                && state.running.iter().any(|running| {
+                    running.id == self.id
+                        && now.duration_since(running.started) >= self.shared.slow_lookup
+                });
+            if gave_up {
+                let key = canonical_hostname(self.host);
+                state.remember_failure(&key, now);
+            }
         }
     }
 }
@@ -140,7 +261,14 @@ impl Resolver {
         Self::with_slow_lookup(operation, SLOW_LOOKUP)
     }
     fn with_slow_lookup(operation: Arc<Operation>, slow_lookup: Duration) -> Self {
-        Self::with_spawner(operation, slow_lookup, |task| {
+        Self::with_options(operation, slow_lookup, POSITIVE_TTL)
+    }
+    fn with_options(
+        operation: Arc<Operation>,
+        slow_lookup: Duration,
+        positive_ttl: Duration,
+    ) -> Self {
+        Self::with_spawner(operation, slow_lookup, positive_ttl, |task| {
             std::thread::Builder::new()
                 .name("discovery-resolver".into())
                 .spawn(task)
@@ -149,6 +277,7 @@ impl Resolver {
     fn with_spawner(
         operation: Arc<Operation>,
         slow_lookup: Duration,
+        positive_ttl: Duration,
         spawn: impl Fn(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
     ) -> Self {
         let shared = Arc::new(Shared {
@@ -156,6 +285,7 @@ impl Resolver {
             wake: Condvar::new(),
             operation,
             slow_lookup,
+            positive_ttl,
         });
         let mut handles = Vec::with_capacity(WORKERS);
         for _ in 0..WORKERS {
@@ -200,51 +330,143 @@ impl Resolver {
         if let Ok(address) = host.parse() {
             return Ok(vec![address]);
         }
+        let parsed = split_host_port(host);
         let (reply, receive) = tokio::sync::oneshot::channel();
         let shared = &self.service.shared;
-        let id = {
+        let (id, coalesce_key, should_wake) = {
             let mut state = shared.state.lock().unwrap();
-            if scope.is_some() && state.is_negatively_cached(host, Instant::now()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "hostname resolution recently failed",
-                ));
+            let now = Instant::now();
+            if let Some((ref key, port)) = parsed {
+                if let Some(ips) = state.cached_ips(key, now) {
+                    return Ok(ips
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect());
+                }
+                if scope.is_some() && state.is_negatively_cached(key, now) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "hostname resolution recently failed",
+                    ));
+                }
+                if state.in_flight.contains_key(key) {
+                    if state.stop || state.workers == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "discovery resolver unavailable or overloaded",
+                        ));
+                    }
+                    let id = state.next_id;
+                    let entry = state.in_flight.get_mut(key).unwrap();
+                    entry.waiters.retain(|waiter| !waiter.reply.is_closed());
+                    if entry.waiters.len() >= MAX_COALESCED_WAITERS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "discovery resolver unavailable or overloaded",
+                        ));
+                    }
+                    if scope.is_some() {
+                        entry.had_scoped = true;
+                    }
+                    entry.waiters.push(InFlightWaiter { id, port, reply });
+                    state.next_id = state.next_id.wrapping_add(1);
+                    let mut upgraded = false;
+                    if let Some(queued) = state
+                        .queue
+                        .iter_mut()
+                        .find(|req| req.coalesce_key.as_deref() == Some(key.as_str()))
+                    {
+                        if queued.scope.is_some() && queued.scope != scope {
+                            queued.scope = None;
+                            upgraded = true;
+                        }
+                    }
+                    (id, Some(key.clone()), upgraded)
+                } else {
+                    state.prune_dead_queued();
+                    let scope_queued = scope
+                        .map(|s| state.queue.iter().filter(|r| r.scope == Some(s)).count())
+                        .unwrap_or(0);
+                    if state.stop
+                        || state.workers == 0
+                        || state.queue.len() >= QUEUED
+                        || (scope.is_some() && scope_queued >= PER_SCOPE_QUEUED)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "discovery resolver unavailable or overloaded",
+                        ));
+                    }
+                    let id = state.next_id;
+                    state.next_id = state.next_id.wrapping_add(1);
+                    state.in_flight.insert(
+                        key.clone(),
+                        InFlight {
+                            had_scoped: scope.is_some(),
+                            waiters: vec![InFlightWaiter { id, port, reply }],
+                        },
+                    );
+                    state.queue.push_back(Request {
+                        id,
+                        scope,
+                        host: host.to_owned(),
+                        coalesce_key: Some(key.clone()),
+                        reply: None,
+                    });
+                    #[cfg(test)]
+                    {
+                        state.peak_queued = state.peak_queued.max(state.queue.len());
+                    }
+                    (id, Some(key.clone()), true)
+                }
+            } else {
+                let key = canonical_hostname(host);
+                if scope.is_some() && state.is_negatively_cached(&key, now) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "hostname resolution recently failed",
+                    ));
+                }
+                state.prune_dead_queued();
+                let scope_queued = scope
+                    .map(|s| state.queue.iter().filter(|r| r.scope == Some(s)).count())
+                    .unwrap_or(0);
+                if state.stop
+                    || state.workers == 0
+                    || state.queue.len() >= QUEUED
+                    || (scope.is_some() && scope_queued >= PER_SCOPE_QUEUED)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "discovery resolver unavailable or overloaded",
+                    ));
+                }
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1);
+                state.queue.push_back(Request {
+                    id,
+                    scope,
+                    host: host.to_owned(),
+                    coalesce_key: None,
+                    reply: Some(reply),
+                });
+                #[cfg(test)]
+                {
+                    state.peak_queued = state.peak_queued.max(state.queue.len());
+                }
+                (id, None, true)
             }
-            state.queue.retain(|request| !request.reply.is_closed());
-            let scope_queued = scope
-                .map(|s| state.queue.iter().filter(|r| r.scope == Some(s)).count())
-                .unwrap_or(0);
-            if state.stop
-                || state.workers == 0
-                || state.queue.len() >= QUEUED
-                || (scope.is_some() && scope_queued >= PER_SCOPE_QUEUED)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "discovery resolver unavailable or overloaded",
-                ));
-            }
-            let id = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            state.queue.push_back(Request {
-                id,
-                scope,
-                host: host.to_owned(),
-                reply,
-            });
-            #[cfg(test)]
-            {
-                state.peak_queued = state.peak_queued.max(state.queue.len());
-            }
-            id
         };
         let _cancel = QueuedCancellation {
             shared,
             id,
             scope,
             host,
+            coalesce_key,
         };
-        shared.wake.notify_one();
+        if should_wake {
+            shared.wake.notify_one();
+        }
         receive
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "discovery resolver stopped"))?
@@ -261,6 +483,7 @@ impl Resolver {
             let mut state = self.service.shared.state.lock().unwrap();
             state.stop = true;
             state.queue.clear();
+            state.in_flight.clear();
         }
         self.service.shared.wake.notify_all();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -293,7 +516,7 @@ fn worker(shared: Arc<Shared>) {
                 if state.stop {
                     return;
                 }
-                state.queue.retain(|request| !request.reply.is_closed());
+                state.prune_dead_queued();
                 if let Some(index) = state
                     .queue
                     .iter()
@@ -304,6 +527,7 @@ fn worker(shared: Arc<Shared>) {
                     state.running.push(Running {
                         id: request.id,
                         scope: request.scope,
+                        coalesce_key: request.coalesce_key.clone(),
                         started,
                     });
                     #[cfg(test)]
@@ -323,28 +547,76 @@ fn worker(shared: Arc<Shared>) {
             addresses.truncate(MAX_ADDRESSES);
             addresses
         });
-        {
+        let coalesced_waiters = {
             let mut state = shared.state.lock().unwrap();
             state.running.retain(|running| running.id != request.id);
-            if request.scope.is_some() {
-                let now = Instant::now();
+            let now = Instant::now();
+            if let Some(key) = request.coalesce_key {
+                let entry = state.in_flight.remove(&key);
+                let had_scoped =
+                    entry.as_ref().is_some_and(|e| e.had_scoped) || request.scope.is_some();
+                match &result {
+                    Ok(addrs) if !addrs.is_empty() => {
+                        // Any usable answer clears negative cache entries, regardless of scope.
+                        state.failed_hosts.remove(&key);
+                        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+                        state.remember_positive(key, ips, now, shared.positive_ttl);
+                    }
+                    Ok(_) => {}
+                    Err(_) if had_scoped && now.duration_since(started) >= shared.slow_lookup => {
+                        state.remember_failure(&key, now);
+                    }
+                    Err(_) => {}
+                }
+                Some(entry.map(|e| e.waiters).unwrap_or_default())
+            } else {
+                let key = canonical_hostname(&request.host);
                 if result.is_ok() {
-                    // An answer, however late, outweighs a caller that gave up on it.
-                    state.failed_hosts.remove(hostname(&request.host));
-                } else if now.duration_since(started) >= shared.slow_lookup {
-                    state.remember_failure(&request.host, now);
+                    state.failed_hosts.remove(&key);
+                } else if request.scope.is_some()
+                    && now.duration_since(started) >= shared.slow_lookup
+                {
+                    state.remember_failure(&key, now);
+                }
+                None
+            }
+        };
+        // This worker takes the next request itself, so the freed share needs no wake-up.
+        if let Some(waiters) = coalesced_waiters {
+            match result {
+                Ok(addrs) => {
+                    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+                    for waiter in waiters {
+                        let mapped = ips
+                            .iter()
+                            .map(|&ip| SocketAddr::new(ip, waiter.port))
+                            .collect();
+                        let _ = waiter.reply.send(Ok(mapped));
+                    }
+                }
+                Err(err) => {
+                    let kind = err.kind();
+                    let msg = err.to_string();
+                    for waiter in waiters {
+                        let _ = waiter.reply.send(Err(io::Error::new(kind, msg.clone())));
+                    }
                 }
             }
+        } else if let Some(reply) = request.reply {
+            let _ = reply.send(result);
         }
-        // This worker takes the next request itself, so the freed share needs no wake-up.
-        let _ = request.reply.send(result);
     }
 }
 // The global service owns its fixed handles until process termination. It never joins a
 // potentially stalled NSS call during async stream/runtime shutdown, and never replaces one.
 impl Drop for Service {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().stop = true;
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.stop = true;
+            state.queue.clear();
+            state.in_flight.clear();
+        }
         self.shared.wake.notify_all();
         let handles = self.handles.get_mut().unwrap();
         for index in (0..handles.len()).rev() {
@@ -457,10 +729,10 @@ mod tests {
             }
         });
         let mut active = Vec::new();
-        for _ in 0..WORKERS {
+        for i in 0..WORKERS {
             let resolver = resolver.clone();
             active.push(tokio::spawn(async move {
-                resolver.lookup("held.invalid:7").await
+                resolver.lookup(&format!("held-{i}.invalid:7")).await
             }));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -471,10 +743,10 @@ mod tests {
         .await
         .unwrap();
         let mut queued = Vec::new();
-        for _ in 0..QUEUED {
+        for i in 0..QUEUED {
             let resolver = resolver.clone();
             queued.push(tokio::spawn(async move {
-                resolver.lookup("queued.invalid:7").await
+                resolver.lookup(&format!("queued-{i}.invalid:7")).await
             }));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -539,6 +811,7 @@ mod tests {
                     Ok(vec!["127.0.0.1:7".parse().unwrap(); 32])
                 }),
                 SLOW_LOOKUP,
+                POSITIVE_TTL,
                 |task| {
                     if starts.fetch_add(1, Ordering::SeqCst) >= available {
                         return Err(io::Error::other("controlled spawn failure"));
@@ -675,7 +948,7 @@ mod tests {
             assert!(call.await.unwrap_err().is_cancelled());
             let failed = |resolver: &Resolver| {
                 let mut state = resolver.service.shared.state.lock().unwrap();
-                state.is_negatively_cached("tracker.invalid:7", Instant::now())
+                state.is_negatively_cached(&canonical_hostname("tracker.invalid:7"), Instant::now())
             };
             let after_cancel = failed(&resolver);
             *gate.0.lock().unwrap() = true;
@@ -765,7 +1038,7 @@ mod tests {
         .unwrap();
         let good = tokio::time::timeout(
             Duration::from_secs(1),
-            resolver.lookup_scoped(Some(good_scope), "good.invalid:7"),
+            resolver.lookup_scoped(Some(good_scope), "good-other.invalid:7"),
         )
         .await
         .expect("other run must not be starved")
@@ -778,5 +1051,182 @@ mod tests {
             assert!(task.await.unwrap().is_ok());
         }
         resolver.finish_controlled().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn positive_cache_reuses_ips_across_ports_and_case() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::controlled({
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec!["203.0.113.5:2710".parse().unwrap()])
+            }
+        });
+        let scope = Some(resolver.next_scope());
+        let first = resolver
+            .lookup_scoped(scope, "Tracker.Example:2710")
+            .await
+            .unwrap();
+        let second = resolver
+            .lookup_scoped(scope, "tracker.example:6969")
+            .await
+            .unwrap();
+        let third = resolver.lookup("TRACKER.EXAMPLE:80").await.unwrap();
+        resolver.finish_controlled().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first,
+            vec!["203.0.113.5:2710".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            second,
+            vec!["203.0.113.5:6969".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(third, vec!["203.0.113.5:80".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn positive_cache_expires_after_ttl_and_skips_empty_answers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::with_options(
+            Arc::new({
+                let calls = calls.clone();
+                move |host| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if host.starts_with("empty.") {
+                        return Ok(Vec::new());
+                    }
+                    let last_octet = (n as u8) + 1;
+                    Ok(vec![format!("203.0.113.{last_octet}:2710")
+                        .parse()
+                        .unwrap()])
+                }
+            }),
+            SLOW_LOOKUP,
+            Duration::from_millis(40),
+        );
+        assert!(resolver
+            .lookup("empty.invalid:2710")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(resolver
+            .lookup("empty.invalid:2710")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "empty answers must not be cached"
+        );
+
+        let a = resolver.lookup("ttl.invalid:2710").await.unwrap();
+        let b = resolver.lookup("ttl.invalid:2710").await.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let c = resolver.lookup("ttl.invalid:2710").await.unwrap();
+        resolver.finish_controlled().await;
+        assert_ne!(a, c);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unscoped_success_clears_negative_cache_for_scoped_callers() {
+        let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::with_options(
+            Arc::new({
+                let should_fail = should_fail.clone();
+                let calls = calls.clone();
+                move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if should_fail.load(Ordering::SeqCst) {
+                        Err(io::Error::new(io::ErrorKind::NotFound, "nxdomain"))
+                    } else {
+                        Ok(vec!["203.0.113.9:6881".parse().unwrap()])
+                    }
+                }
+            }),
+            Duration::ZERO,
+            Duration::ZERO, // disable positive cache so we specifically verify negative cache cleared
+        );
+        let scope = Some(resolver.next_scope());
+        assert!(resolver
+            .lookup_scoped(scope, "recover.invalid:6881")
+            .await
+            .is_err());
+        // Negatively cached for scoped callers.
+        assert_eq!(
+            resolver
+                .lookup_scoped(scope, "recover.invalid:6881")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        // An unscoped lookup succeeds and must clear the negative entry.
+        should_fail.store(false, Ordering::SeqCst);
+        assert!(resolver.lookup("recover.invalid:6881").await.is_ok());
+        assert!(resolver
+            .lookup_scoped(scope, "recover.invalid:6881")
+            .await
+            .is_ok());
+        resolver.finish_controlled().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_lookups_for_same_hostname_coalesce_to_one_worker() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::controlled({
+            let gate = gate.clone();
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    released = gate.1.wait(released).unwrap();
+                }
+                Ok(vec!["203.0.113.42:2710".parse().unwrap()])
+            }
+        });
+        let scope = Some(resolver.next_scope());
+        let mut tasks = Vec::new();
+        for i in 0..8u16 {
+            let resolver = resolver.clone();
+            let port = 2710 + i;
+            let host = if i % 2 == 0 {
+                format!("shared.invalid:{port}")
+            } else {
+                format!("SHARED.invalid:{port}")
+            };
+            tasks.push(tokio::spawn(async move {
+                (port, resolver.lookup_scoped(scope, &host).await.unwrap())
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Give sibling tasks a chance to enqueue/coalesce before releasing the gate.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for task in tasks {
+            let (port, addrs) = task.await.unwrap();
+            assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 42], port))]);
+        }
+        resolver.finish_controlled().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
