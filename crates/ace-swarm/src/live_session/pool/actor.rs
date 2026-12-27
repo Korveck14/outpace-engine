@@ -602,9 +602,7 @@ impl PoolActor<'_> {
             }
             PoolWake::Gossip(learned) => {
                 self.gossip = None;
-                for (addr, kind) in learned.into_learned() {
-                    self.candidates.learn(addr, kind);
-                }
+                self.candidates.learn_gossip(learned);
                 self.admit_deferred_initial().await;
                 self.maybe_refill(true);
                 WakeOutcome::Continue

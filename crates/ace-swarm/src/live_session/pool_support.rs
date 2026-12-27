@@ -313,9 +313,14 @@ pub(super) fn stale_gossip_job_with_policy(
             for _ in 0..32 {
                 match upstream.session.read_message().await {
                     Ok(PeerMessage::Unknown { id: 12, payload }) => {
-                        for addr in ace_wire::peer_exchange::parse_peer_exchange(&payload) {
-                            if referral_allowed(sender, addr) {
-                                learned.learn(addr, CandidateKind::Pex);
+                        for peer in ace_wire::peer_exchange::parse_peer_exchange_detailed(&payload)
+                        {
+                            if referral_allowed(sender, peer.addr) {
+                                learned.learn_with_window(
+                                    peer.addr,
+                                    CandidateKind::Pex,
+                                    peer.window,
+                                );
                             }
                         }
                     }

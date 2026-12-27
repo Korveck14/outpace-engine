@@ -305,6 +305,7 @@ impl SessionCandidates {
             .min()
     }
 
+    #[cfg(test)]
     pub(super) fn into_learned(self) -> Vec<(SocketAddrV4, CandidateKind)> {
         self.entries.into_iter().map(|c| (c.addr, c.kind)).collect()
     }
