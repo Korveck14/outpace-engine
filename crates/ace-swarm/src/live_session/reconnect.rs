@@ -1,6 +1,6 @@
 //! Bounded, session-local upstream knowledge and retry timing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,16 @@ struct Candidate {
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
+    /// Most recent live piece window advertised for this peer via PEX (`id=12`), if any.
+    pex_window: Option<ace_wire::peer_exchange::PieceWindow>,
+}
+
+fn pex_window_rank(window: Option<ace_wire::peer_exchange::PieceWindow>, next_needed: u64) -> u8 {
+    match window {
+        Some(w) if w.covers(next_needed) => 0,
+        None => 1,
+        Some(_) => 2,
+    }
 }
 
 impl Candidate {
@@ -84,6 +94,8 @@ impl Candidate {
 #[derive(Default)]
 pub(super) struct SessionCandidates {
     entries: Vec<Candidate>,
+    /// O(1) lookup from endpoint to its index in `entries`.
+    index: HashMap<SocketAddrV4, usize>,
     /// Source-signature rejections (#561), so eviction and re-learning cannot drop them.
     rejections: Vec<(SocketAddrV4, Instant)>,
     policy: crate::peer_policy::PeerPolicy,
@@ -93,9 +105,19 @@ impl SessionCandidates {
     pub(super) fn with_policy(policy: crate::peer_policy::PeerPolicy) -> Self {
         Self {
             entries: Vec::new(),
+            index: HashMap::new(),
             rejections: Vec::new(),
             policy,
         }
+    }
+
+    fn get(&self, addr: SocketAddrV4) -> Option<&Candidate> {
+        self.index.get(&addr).and_then(|&i| self.entries.get(i))
+    }
+
+    fn get_mut(&mut self, addr: SocketAddrV4) -> Option<&mut Candidate> {
+        let &i = self.index.get(&addr)?;
+        self.entries.get_mut(i)
     }
 
     pub(super) fn policy(&self) -> &crate::peer_policy::PeerPolicy {
@@ -103,7 +125,19 @@ impl SessionCandidates {
     }
 
     /// Remember `addr`. Returns whether it was not known before and is now stored.
-    pub(super) fn learn(&mut self, addr: SocketAddrV4, mut kind: CandidateKind) -> bool {
+    pub(super) fn learn(&mut self, addr: SocketAddrV4, kind: CandidateKind) -> bool {
+        self.learn_with_window(addr, kind, None)
+    }
+
+    /// Remember `addr` along with an optional PEX-advertised piece window.
+    /// Repeated gossip may refresh the window or upgrade `kind`, but never resets
+    /// failure backoff or cooldowns.
+    pub(super) fn learn_with_window(
+        &mut self,
+        addr: SocketAddrV4,
+        mut kind: CandidateKind,
+        pex_window: Option<ace_wire::peer_exchange::PieceWindow>,
+    ) -> bool {
         let origin = match kind {
             CandidateKind::Source => super::PeerSource::SourceAnnounce,
             CandidateKind::Pex => super::PeerSource::Pex,
@@ -128,8 +162,11 @@ impl SessionCandidates {
             // Preserve excess announcements as ordinary learned peers, without priority.
             kind = CandidateKind::Pex;
         }
-        if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(candidate) = self.get_mut(addr) {
             candidate.kind = candidate.kind.min(kind);
+            if pex_window.is_some() {
+                candidate.pex_window = pex_window;
+            }
             return false; // Repeated gossip must not reset a failed connection's cooldown.
         }
         if self.entries.len() == MAX_CANDIDATES {
@@ -137,10 +174,14 @@ impl SessionCandidates {
             // same kind, a failed entry can still make room for a new eligible address
             // (#734). An active rejection or explicit cooldown is not that entry.
             let now = Instant::now();
-            let Some(index) = self.eviction_index(kind, addr, now) else {
+            let Some(evict_at) = self.eviction_index(kind, addr, now) else {
                 return false;
             };
-            self.entries.remove(index);
+            let removed = self.entries.remove(evict_at);
+            self.index.remove(&removed.addr);
+            for (pos, entry) in self.entries.iter().enumerate().skip(evict_at) {
+                self.index.insert(entry.addr, pos);
+            }
         }
         let now = Instant::now();
         let rejected_until = self
@@ -148,6 +189,7 @@ impl SessionCandidates {
             .iter()
             .find(|&&(rejected, until)| rejected == addr && until > now)
             .map(|&(_, until)| until);
+        let pos = self.entries.len();
         self.entries.push(Candidate {
             addr,
             kind,
@@ -162,7 +204,9 @@ impl SessionCandidates {
             edge_until: None,
             backoff_until: None,
             origin,
+            pex_window,
         });
+        self.index.insert(addr, pos);
         true
     }
 
@@ -207,10 +251,10 @@ impl SessionCandidates {
     /// [`learn`](Self::learn) a warm-peer cache hint, remembering that origin when the
     /// address is new to the session.
     pub(super) fn learn_warm(&mut self, addr: SocketAddrV4, kind: CandidateKind) {
-        let known = self.entries.iter().any(|c| c.addr == addr);
+        let known = self.index.contains_key(&addr);
         self.learn(addr, kind);
         if !known {
-            if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            if let Some(candidate) = self.get_mut(addr) {
                 candidate.origin = super::PeerSource::WarmCache;
             }
         }
@@ -218,9 +262,7 @@ impl SessionCandidates {
 
     /// How the session learned `addr`, for per-peer statistics (#700).
     pub(super) fn peer_source(&self, addr: SocketAddrV4) -> super::PeerSource {
-        self.entries
-            .iter()
-            .find(|candidate| candidate.addr == addr)
+        self.get(addr)
             .map_or(super::PeerSource::Discovery, |candidate| candidate.origin)
     }
 
@@ -269,7 +311,7 @@ impl SessionCandidates {
 
     pub(super) fn learn_gossip(&mut self, learned: Self) {
         for candidate in learned.entries {
-            self.learn(candidate.addr, candidate.kind);
+            self.learn_with_window(candidate.addr, candidate.kind, candidate.pex_window);
         }
     }
 
@@ -278,44 +320,36 @@ impl SessionCandidates {
     }
 
     pub(super) fn kind(&self, addr: SocketAddrV4) -> CandidateKind {
-        self.entries
-            .iter()
-            .find(|candidate| candidate.addr == addr)
+        self.get(addr)
             .map_or(CandidateKind::Discovered, |candidate| candidate.kind)
     }
 
     pub(super) fn explorations(&self, addr: SocketAddrV4) -> u64 {
-        self.entries
-            .iter()
-            .find(|c| c.addr == addr)
-            .map_or(0, |c| c.explorations)
+        self.get(addr).map_or(0, |c| c.explorations)
     }
 
     #[cfg(test)]
     pub(super) fn failure_snapshot(&self, addr: SocketAddrV4) -> Option<(u32, Instant)> {
-        self.entries
-            .iter()
-            .find(|c| c.addr == addr)
-            .map(|c| (c.failures, c.retry_at))
+        self.get(addr).map(|c| (c.failures, c.retry_at))
     }
 
     // A completed opportunity advances exploration even when its window is stale.
     // Cancelled, duplicate and unselected transports consume no opportunity.
     pub(super) fn explored(&mut self, addr: SocketAddrV4) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.explorations = c.explorations.saturating_add(1);
         }
     }
 
     pub(super) fn admitted(&mut self, addr: SocketAddrV4) {
         self.explored(addr);
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.admissions = c.admissions.saturating_add(1);
         }
     }
 
     pub(super) fn attempting(&mut self, addr: SocketAddrV4, until: Instant) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.retry_after(until);
         }
     }
@@ -323,7 +357,7 @@ impl SessionCandidates {
     /// Keep a reachable peer out of selection until `until` without counting a failure:
     /// its window was behind the live edge (#601), which says nothing about the link.
     pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.choked_hold = false;
             c.edge_until = Some(c.edge_until.map_or(until, |old| old.max(until)));
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
@@ -335,7 +369,7 @@ impl SessionCandidates {
     /// output. Unlike a live-edge cooldown, refill lifts it with
     /// [`Self::release_choked_holds`] when no other candidate is left to dial.
     pub(super) fn cool_down_choked(&mut self, addr: SocketAddrV4, until: Instant) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             // A longer hold already there keeps the flag only if it is a choked hold too: a
             // live-edge cooldown clears it and is never lifted early.
             c.choked_hold = c.held_until.is_none_or(|old| old <= until || c.choked_hold);
@@ -380,6 +414,7 @@ impl SessionCandidates {
 
     /// Full-pool exploration survives productive output, which resets ordinary refill
     /// exploration. Try the least recently probed independent endpoint first.
+    #[cfg(test)]
     pub(super) fn next_probe(
         &self,
         now: Instant,
@@ -398,22 +433,50 @@ impl SessionCandidates {
             .map(|c| c.addr)
     }
 
+    /// Like [`Self::next_probe`], preferring candidates whose persisted PEX window covers
+    /// `next_needed` (and unknown-window candidates ahead of known non-covering windows)
+    /// within the same probe recency cohort.
+    pub(super) fn next_probe_for(
+        &self,
+        now: Instant,
+        round_start: Instant,
+        next_needed: u64,
+        inactive_host: impl Fn(SocketAddrV4) -> bool,
+    ) -> Option<SocketAddrV4> {
+        self.entries
+            .iter()
+            .filter(|c| {
+                c.retry_at <= now
+                    && c.last_probe.is_none_or(|last| last < round_start)
+                    && self.policy.permits(c.addr)
+                    && inactive_host(c.addr)
+            })
+            .min_by_key(|c| {
+                (
+                    c.last_probe,
+                    pex_window_rank(c.pex_window, next_needed),
+                    c.kind,
+                )
+            })
+            .map(|c| c.addr)
+    }
+
     pub(super) fn mark_probed(&mut self, addr: SocketAddrV4, now: Instant) {
-        if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(candidate) = self.get_mut(addr) {
             candidate.last_probe = Some(now);
         }
     }
 
     pub(super) fn failed(&mut self, addr: SocketAddrV4, now: Instant) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.failures = c.failures.saturating_add(1);
             let cap = if c.kind == CandidateKind::Source {
                 4
             } else {
-                8
+                64
             };
             let until =
-                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(3)).min(cap));
+                now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(6)).min(cap));
             c.backoff_until = Some(until);
             c.retry_after(until);
         }
@@ -432,7 +495,7 @@ impl SessionCandidates {
             }
         }
         self.rejections.push((addr, until));
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.rejected_until = Some(c.rejected_until.map_or(until, |old| old.max(until)));
             c.retry_after(until);
         }
@@ -445,7 +508,7 @@ impl SessionCandidates {
             candidate.admissions = 0;
             candidate.explorations = 0;
         }
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(c) = self.get_mut(addr) {
             c.failures = 0;
             c.backoff_until = None;
             c.retry_after(Instant::now());
@@ -455,7 +518,7 @@ impl SessionCandidates {
     // Refreshing an obsolete active source window is neither a network failure nor a
     // new exploration. Preserve failure history while allowing fresh window validation.
     pub(super) fn refresh_stale_transport(&mut self, addr: SocketAddrV4, now: Instant) {
-        if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+        if let Some(candidate) = self.get_mut(addr) {
             candidate.retry_after(now);
         }
     }
@@ -966,5 +1029,91 @@ mod private_policy_tests {
         in_flight.attempting(b, now + Duration::from_secs(5));
         assert!(!in_flight.has_ready_alternative(a, now, |_| false));
         assert!(in_flight.has_ready_alternative(a, now + Duration::from_secs(5), |_| false));
+    }
+
+    fn test_addr(port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 1), port)
+    }
+
+    #[test]
+    fn non_source_backoff_caps_at_64s_while_source_stays_at_4s() {
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(test_addr(1), CandidateKind::Pex);
+        candidates.learn(test_addr(2), CandidateKind::Source);
+        let now = Instant::now();
+        let expected_pex = [1u64, 2, 4, 8, 16, 32, 64, 64];
+        for &secs in &expected_pex {
+            candidates.failed(test_addr(1), now);
+            let (_, retry_at) = candidates.failure_snapshot(test_addr(1)).unwrap();
+            assert_eq!(retry_at.duration_since(now), Duration::from_secs(secs));
+        }
+        let expected_src = [1u64, 2, 4, 4];
+        for &secs in &expected_src {
+            candidates.failed(test_addr(2), now);
+            let (_, retry_at) = candidates.failure_snapshot(test_addr(2)).unwrap();
+            assert_eq!(retry_at.duration_since(now), Duration::from_secs(secs));
+        }
+    }
+
+    #[test]
+    fn index_stays_consistent_across_capacity_evictions_and_relearning() {
+        let mut candidates = SessionCandidates::default();
+        let now = Instant::now();
+        for p in 1..=(MAX_CANDIDATES as u16) {
+            assert!(candidates.learn(test_addr(p), CandidateKind::Discovered));
+        }
+        // Fail slot 10 so it becomes the eviction victim when a new Discovered peer arrives.
+        candidates.failed(test_addr(10), now);
+        candidates.failed(test_addr(10), now);
+        assert!(candidates.learn(
+            test_addr((MAX_CANDIDATES + 1) as u16),
+            CandidateKind::Discovered
+        ));
+        assert_eq!(candidates.failure_snapshot(test_addr(10)), None);
+        assert!(candidates
+            .failure_snapshot(test_addr((MAX_CANDIDATES + 1) as u16))
+            .is_some());
+        // Verify every retained entry's O(1) index matches its position in `entries`.
+        assert_eq!(candidates.index.len(), candidates.entries.len());
+        for (pos, entry) in candidates.entries.iter().enumerate() {
+            assert_eq!(candidates.index.get(&entry.addr), Some(&pos));
+        }
+    }
+
+    #[test]
+    fn next_probe_for_prefers_persisted_pex_window_covering_cursor() {
+        use ace_wire::peer_exchange::PieceWindow;
+
+        let mut candidates = SessionCandidates::default();
+        let behind = test_addr(1);
+        let unknown = test_addr(2);
+        let covering = test_addr(3);
+        candidates.learn_with_window(
+            behind,
+            CandidateKind::Pex,
+            Some(PieceWindow { min: 10, max: 20 }),
+        );
+        candidates.learn_with_window(unknown, CandidateKind::Pex, None);
+        candidates.learn_with_window(
+            covering,
+            CandidateKind::Pex,
+            Some(PieceWindow { min: 90, max: 120 }),
+        );
+
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            candidates.next_probe_for(now, now, 100, |_| true),
+            Some(covering)
+        );
+        candidates.mark_probed(covering, now);
+        assert_eq!(
+            candidates.next_probe_for(now, now, 100, |_| true),
+            Some(unknown)
+        );
+        candidates.mark_probed(unknown, now);
+        assert_eq!(
+            candidates.next_probe_for(now, now, 100, |_| true),
+            Some(behind)
+        );
     }
 }
