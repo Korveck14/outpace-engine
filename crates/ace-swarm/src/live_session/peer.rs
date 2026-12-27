@@ -55,16 +55,30 @@ pub(super) async fn peer_worker_with_stats<S>(
     // the read timeout. So a received message costs one flag, not a timer or a clock read.
     let mut heard = false;
     let mut silent_since = tokio::time::Instant::now();
+    // Bounded batch buffer for chunk_request_frame (15 B each, <= 64 frames = 960 B per write).
+    const MAX_REQUEST_BATCH_FRAMES: usize = 64;
+    let mut request_buf = Vec::new();
     loop {
         let message = tokio::select! {
             command = commands.recv() => {
                 match command {
                     Some(PeerCommand::RequestPiece { piece, chunks_per_piece }) => {
-                        for chunk in 0..chunks_per_piece {
+                        let piece_u32 = piece as u32;
+                        let mut chunk = 0u16;
+                        while chunk < chunks_per_piece {
                             if piece < request_floor.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if let Err(error) = session.send(&chunk_request(piece as u32, chunk)).await {
+                            request_buf.clear();
+                            let batch_end = chunks_per_piece
+                                .min(chunk.saturating_add(MAX_REQUEST_BATCH_FRAMES as u16));
+                            while chunk < batch_end {
+                                request_buf.extend_from_slice(
+                                    &ace_wire::live_codec::chunk_request_frame(piece_u32, chunk),
+                                );
+                                chunk += 1;
+                            }
+                            if let Err(error) = session.send_frame(&request_buf).await {
                                 let reason = PeerLossReason::write(&error);
                                 let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                                 return;

@@ -296,8 +296,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         Ok(())
     }
 
-    /// Send one already encoded, length-prefixed frame, such as
-    /// [`ace_wire::live_codec::live_have_frame`]. The caller owns the framing.
+    /// Send one or more already-encoded, length-prefixed frames concatenated in `frame`,
+    /// such as [`ace_wire::live_codec::live_have_frame`] or batched
+    /// [`ace_wire::live_codec::chunk_request_frame`]s, in a single `write_all`. The caller
+    /// owns the framing.
     pub async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
         with_timeout(self.timeout, self.stream.write_all(frame)).await??;
         Ok(())
@@ -1997,5 +1999,28 @@ async fn connect_enables_tcp_nodelay() {
     drop(accept.await.unwrap());
 }
 
+#[tokio::test]
+async fn send_frame_delivers_concatenated_multi_frame_batch() {
+    use ace_wire::live_codec::{chunk_request, chunk_request_frame};
+
+    let (client, server) = tokio::io::duplex(1024);
+    let mut sender = PeerSession::new(client);
+    let mut receiver = PeerSession::new(server);
+
+    let mut batch = Vec::with_capacity(4 * 15);
+    for chunk in 0..4u16 {
+        batch.extend_from_slice(&chunk_request_frame(99, chunk));
+    }
+    sender.send_frame(&batch).await.unwrap();
+
+    for chunk in 0..4u16 {
+        let msg = receiver.read_message().await.unwrap();
+        assert_eq!(msg, chunk_request(99, chunk));
+    }
+}
+
 #[cfg(test)]
 mod receive_bench;
+
+#[cfg(test)]
+mod send_bench;

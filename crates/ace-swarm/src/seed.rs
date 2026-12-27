@@ -10,7 +10,9 @@ use ace_peer::Result;
 use ace_wire::bencode::Bencode;
 use ace_wire::extended::{ExtendedHandshake, LivePosition, OutgoingExtendedHandshake};
 use ace_wire::identity::Identity;
-use ace_wire::live_codec::{live_bitfield, live_have, live_trailing_edge_frame};
+#[cfg(test)]
+use ace_wire::live_codec::live_have;
+use ace_wire::live_codec::{live_bitfield, live_have_frame, live_trailing_edge_frame};
 use ace_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
@@ -435,7 +437,8 @@ async fn advance_live_edge<S: AsyncRead + AsyncWrite + Unpin>(
     let min = pieces.first().copied();
     for piece in pieces {
         if advertised_window.max.is_none_or(|max| piece > max) {
-            session.send(&live_have(piece as u32)).await?;
+            let frame = live_have_frame(piece as u32);
+            session.send_frame(&frame).await?;
             advertised_window.max = Some(piece);
             if debug {
                 crate::alog!("[seed-session] -> live HAVE piece={piece}");
