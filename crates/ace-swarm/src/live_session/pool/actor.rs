@@ -1465,10 +1465,12 @@ impl PoolActor<'_> {
             }
             // Request receipt/activity accounting is independent of durable byte
             // provenance; retain its existing behavior for completed-piece no-ops.
+            let piece_done =
+                outcome.completed || self.continuity.reasm.ready_piece(piece).is_some();
             if outcome.contributed && !outcome.completed {
                 self.continuity
                     .note_chunk(piece, lc.chunk, self.chunks_per_piece);
-            } else if self.continuity.reasm.ready_piece(piece).is_some() {
+            } else if piece_done {
                 // Every held piece completes in the scheduler, including one that is not
                 // eligible for publication (#602): publication rejects that one on its own,
                 // and a held piece must never be downloaded again.
@@ -1483,10 +1485,12 @@ impl PoolActor<'_> {
                 let _ = observer.send((piece, addr));
             }
             self.start_publication();
-            let newly_lost =
-                advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
-                    .await;
-            record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+            if piece_done {
+                let newly_lost =
+                    advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
+                        .await;
+                record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+            }
         }
         PieceOutcome::Progress {
             activity: made_activity,

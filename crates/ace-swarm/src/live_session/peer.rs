@@ -71,6 +71,21 @@ pub(super) async fn peer_worker_with_stats<S>(
                             }
                         }
                     }
+                    Some(PeerCommand::RequestChunks { piece, chunks }) => {
+                        for chunk in chunks {
+                            if piece < request_floor.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Err(error) = session
+                                .send(&chunk_request(piece as u32, chunk))
+                                .await
+                            {
+                                let reason = PeerLossReason::write(&error);
+                                let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
+                                return;
+                            }
+                        }
+                    }
                     Some(PeerCommand::Send(msg)) => {
                         if let Err(error) = session.send(&msg).await {
                             let reason = PeerLossReason::write(&error);

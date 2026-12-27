@@ -244,6 +244,12 @@ pub(super) enum PeerCommand {
         piece: u64,
         chunks_per_piece: u16,
     },
+    /// Request only the still-missing chunks of a partially received piece (retries and
+    /// cursor hedges), avoiding redundant re-download of chunks already in `PieceReassembler`.
+    RequestChunks {
+        piece: u64,
+        chunks: Vec<u16>,
+    },
     Send(PeerMessage),
     /// Announce a newly stored live piece (Acestream id=4), encoded by the worker on the
     /// stack so the per-peer fan-out allocates nothing.
@@ -777,6 +783,7 @@ pub(super) struct Continuity {
     reconnect_pool: bool,
     admitted_upstreams: u32,
     pub(super) live_recovery: LiveRecoveryConfig,
+    pub(super) chunks_per_piece: u16,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
     /// Leaves out what the emitter sends again (#826); `None` passes it on.

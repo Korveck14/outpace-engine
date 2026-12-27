@@ -2954,7 +2954,7 @@ async fn withheld_receipt_count_without_assembled_piece_stays_requestable() {
     let retry = commands.try_recv();
     shutdown_peer_runtimes(&mut peers).await;
     assert!(
-        matches!(retry, Ok(PeerCommand::RequestPiece { piece: 7, .. })),
+        matches!(retry, Ok(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1]),
         "an unassembled piece must not be remembered as complete while output is withheld: {retry:?}"
     );
 }
@@ -3069,7 +3069,7 @@ async fn receipt_count_without_assembled_piece_stays_requestable_after_startup()
     let retry = commands.try_recv();
     shutdown_peer_runtimes(&mut peers).await;
     assert!(
-        matches!(retry, Ok(PeerCommand::RequestPiece { piece: 7, .. })),
+        matches!(retry, Ok(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1]),
         "an unassembled piece must stay requestable after startup: {retry:?}"
     );
 }
@@ -3115,10 +3115,10 @@ async fn timed_out_piece_without_eligible_peer_retries_on_unchoke_and_keeps_part
     shutdown_peer_runtimes(&mut peers).await;
     assert!(matches!(
         retry,
-        Ok(PeerCommand::RequestPiece {
+        Ok(PeerCommand::RequestChunks {
             piece: 7,
-            chunks_per_piece: 2
-        })
+            ref chunks,
+        }) if chunks == &[1]
     ));
     c.reasm.add_block(7, 4, &[5, 6, 7, 8]).unwrap();
     assert!(c.note_chunk(7, 1, 2));
@@ -3851,5 +3851,59 @@ async fn adaptive_cursor_hedge_rehedge_waits_full_delay_after_timeout_retransmit
     assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
     assert_eq!(c.cursor_hedges, 2);
 
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+#[tokio::test]
+async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
+    let mut stream_info = info();
+    stream_info.piece_length = 4 * 16_384;
+    stream_info.chunk_length = 16_384;
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 2,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&stream_info, 7, 8, 1, policy);
+    let addr1 = "127.0.0.1:1".parse().unwrap();
+    let addr2 = "127.0.0.1:2".parse().unwrap();
+    let (peer1, mut cmd1) = test_pool_peer(addr1);
+    let (peer2, mut cmd2) = test_pool_peer(addr2);
+    let mut peers = BTreeMap::from([(1, peer1), (2, peer2)]);
+    c.register_active_peer(1, addr1, live_pos(7, 8));
+    c.register_active_peer(2, addr2, live_pos(7, 8));
+    c.set_peer_unchoked(1, true);
+    c.set_peer_unchoked(2, true);
+    advance_pool_requests(&mut peers, &mut c, 4).await;
+    // Drain initial full-piece requests.
+    while cmd1.try_recv().is_ok() {}
+    while cmd2.try_recv().is_ok() {}
+
+    // Record 2 of 4 chunks (chunks 0 and 2) on cursor piece 7.
+    c.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
+    c.reasm.add_block(7, 2 * 16_384, &[0xbb; 16_384]).unwrap();
+
+    // Base hedge delay is 500 ms; with 2/4 chunks filled (>= 50%), pace-aware delay doubles to 1000 ms.
+    let started = c.requested_at[&7];
+    let timeout = policy.request_timeout();
+    let base = c.active_peers.hedge_delay(7, &c.scheduler, timeout);
+    let effective = c.effective_cursor_hedge_delay(7, timeout);
+    assert!(
+        effective > base,
+        "half-filled cursor piece should double hedge delay ({effective:?} vs {base:?})"
+    );
+    // At base delay, hedge must NOT fire yet.
+    retransmit_stalled_requests(&mut peers, &mut c, 4, (started + base).0).await;
+    assert!(cmd1.try_recv().is_err() && cmd2.try_recv().is_err());
+
+    // At effective delay, cursor hedge fires requesting ONLY the 2 missing chunks [1, 3].
+    retransmit_stalled_requests(&mut peers, &mut c, 4, (started + effective).0).await;
+    let hedged = cmd1.try_recv().ok().or_else(|| cmd2.try_recv().ok());
+    assert!(
+        matches!(
+            hedged,
+            Some(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1, 3]
+        ),
+        "expected missing-only RequestChunks([1, 3]), got {hedged:?}"
+    );
     shutdown_peer_runtimes(&mut peers).await;
 }

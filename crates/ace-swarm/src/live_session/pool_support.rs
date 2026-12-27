@@ -436,17 +436,39 @@ fn advance_with_slots(
     let now = continuity.output_clock.now(Instant::now());
     let mut failed = HashSet::new();
     for assignment in assignments {
+        let is_solo = !continuity.solo.is_empty() && continuity.solo.owned(assignment.piece);
+        let command = if is_solo {
+            Some(PeerCommand::RequestPiece {
+                piece: assignment.piece,
+                chunks_per_piece,
+            })
+        } else {
+            match continuity
+                .reasm
+                .missing_chunks(assignment.piece, chunks_per_piece)
+            {
+                Some(missing) if missing.is_empty() => None,
+                Some(missing) => Some(PeerCommand::RequestChunks {
+                    piece: assignment.piece,
+                    chunks: missing,
+                }),
+                None => Some(PeerCommand::RequestPiece {
+                    piece: assignment.piece,
+                    chunks_per_piece,
+                }),
+            }
+        };
+        let Some(command) = command else {
+            continuity
+                .active_peers
+                .cancel_assignment(assignment.peer_id, assignment.piece);
+            continuity.scheduler.on_drop(assignment.piece);
+            continue;
+        };
         let admitted = if failed.contains(&assignment.peer_id) {
             None
         } else if let Some(peer) = peers.get(&assignment.peer_id) {
-            if peer
-                .commands
-                .try_send(PeerCommand::RequestPiece {
-                    piece: assignment.piece,
-                    chunks_per_piece,
-                })
-                .is_err()
-            {
+            if peer.commands.try_send(command).is_err() {
                 // Retain this generation for its queued reliable events.
                 peer.worker.abort();
                 failed.insert(assignment.peer_id);
@@ -657,13 +679,21 @@ fn hedge_cursor_request(
     };
     let timeout = continuity.live_recovery.request_timeout();
     if now.duration_since(started) >= timeout
-        || now.duration_since(hedge_base)
-            < continuity
-                .active_peers
-                .hedge_delay(piece, &continuity.scheduler, timeout)
+        || now.duration_since(hedge_base) < continuity.effective_cursor_hedge_delay(piece, timeout)
     {
         return;
     }
+    let command = match continuity.reasm.missing_chunks(piece, chunks_per_piece) {
+        Some(missing) if missing.is_empty() => return,
+        Some(missing) => PeerCommand::RequestChunks {
+            piece,
+            chunks: missing,
+        },
+        None => PeerCommand::RequestPiece {
+            piece,
+            chunks_per_piece,
+        },
+    };
     let Some(id) = continuity.active_peers.hedge_backup_peer(
         piece,
         &continuity.scheduler,
@@ -678,14 +708,7 @@ fn hedge_cursor_request(
     {
         return;
     }
-    if peers[&id]
-        .commands
-        .try_send(PeerCommand::RequestPiece {
-            piece,
-            chunks_per_piece,
-        })
-        .is_ok()
-    {
+    if peers[&id].commands.try_send(command).is_ok() {
         if continuity.hedged_cursor == Some(piece) {
             continuity.cursor_hedges = continuity.cursor_hedges.saturating_add(1);
         } else {

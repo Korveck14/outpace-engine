@@ -358,6 +358,34 @@ impl PieceReassembler {
             .map_or(0, |piece| piece.filled_offsets.len())
     }
 
+    /// Chunk indices (`0..chunks_per_piece`) still missing for a partial piece on the fixed
+    /// chunk grid. Returns `Some(Vec::new())` when `index` is already complete or behind
+    /// `next_emit`, `Some(missing)` when `index` has partial progress, and `None` when no
+    /// blocks have been received for `index` yet (or `chunks_per_piece` does not divide
+    /// `piece_length`).
+    pub fn missing_chunks(&self, index: u64, chunks_per_piece: u16) -> Option<Vec<u16>> {
+        if index < self.next_emit || self.complete.contains_key(&index) {
+            return Some(Vec::new());
+        }
+        let partial = self.partial.get(&index)?;
+        if chunks_per_piece == 0
+            || !self
+                .piece_length
+                .is_multiple_of(u64::from(chunks_per_piece))
+        {
+            return None;
+        }
+        let chunk_len = self.piece_length / u64::from(chunks_per_piece);
+        let mut missing = Vec::new();
+        for chunk in 0..chunks_per_piece {
+            let offset = u64::from(chunk) * chunk_len;
+            if !partial.filled_offsets.contains(&offset) {
+                missing.push(chunk);
+            }
+        }
+        Some(missing)
+    }
+
     /// Discard only incomplete bytes for a rejected piece before requesting it again.
     /// The emit cursor and completed, authenticated pieces remain unchanged.
     pub fn discard_partial(&mut self, index: u64) {
@@ -1018,5 +1046,28 @@ mod tests {
         // Default (no window set): behavior is unchanged for legacy/trusted callers.
         let mut r = PieceReassembler::new(2, 0);
         assert!(r.add_block(1_000_000, 0, &[9, 9]).is_ok());
+    }
+
+    #[test]
+    fn missing_chunks_distinguishes_absent_partial_complete_and_emitted() {
+        let mut r = PieceReassembler::new(16, 5);
+        // Behind next_emit -> empty (already emitted).
+        assert_eq!(r.missing_chunks(4, 4), Some(Vec::new()));
+        // Never started -> None (caller requests all chunks).
+        assert_eq!(r.missing_chunks(5, 4), None);
+        // Partial progress -> only missing indices.
+        r.add_block(5, 0, &[1; 4]).unwrap();
+        r.add_block(5, 8, &[3; 4]).unwrap();
+        assert_eq!(r.missing_chunks(5, 4), Some(vec![1, 3]));
+        // Non-divisible grid -> None.
+        assert_eq!(r.missing_chunks(5, 3), None);
+        assert_eq!(r.missing_chunks(5, 0), None);
+        // Completed -> empty.
+        r.add_block(5, 4, &[2; 4]).unwrap();
+        r.add_block(5, 12, &[4; 4]).unwrap();
+        assert_eq!(r.missing_chunks(5, 4), Some(Vec::new()));
+        // Emitted -> still empty.
+        assert_eq!(r.take_ready().len(), 16);
+        assert_eq!(r.missing_chunks(5, 4), Some(Vec::new()));
     }
 }
