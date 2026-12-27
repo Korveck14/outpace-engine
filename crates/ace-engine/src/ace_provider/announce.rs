@@ -35,6 +35,24 @@ pub async fn announce_infohash_periodically_dynamic(
     .await;
 }
 
+/// Waits until `port_rx` transitions to a different value than `current`, returning `true` on an
+/// actual change or `false` if the watch sender closed. Redundant notifications repeating the
+/// same port are ignored so an in-flight announce round or interval sleep is not spuriously
+/// interrupted.
+async fn wait_for_port_change(
+    port_rx: &mut tokio::sync::watch::Receiver<Option<u16>>,
+    current: Option<u16>,
+) -> bool {
+    loop {
+        if port_rx.changed().await.is_err() {
+            return false;
+        }
+        if *port_rx.borrow_and_update() != current {
+            return true;
+        }
+    }
+}
+
 pub(super) async fn announce_infohash_periodically_dynamic_with<F, Fut>(
     mut port_rx: tokio::sync::watch::Receiver<Option<u16>>,
     mut announce_once: F,
@@ -47,8 +65,8 @@ pub(super) async fn announce_infohash_periodically_dynamic_with<F, Fut>(
         if let Some(port) = port {
             tokio::select! {
                 biased;
-                changed = port_rx.changed() => {
-                    if changed.is_err() {
+                changed = wait_for_port_change(&mut port_rx, Some(port)) => {
+                    if !changed {
                         std::future::pending::<()>().await;
                     }
                     continue;
@@ -58,8 +76,8 @@ pub(super) async fn announce_infohash_periodically_dynamic_with<F, Fut>(
         }
         tokio::select! {
             _ = tokio::time::sleep(SEEDER_ANNOUNCE_INTERVAL) => {},
-            changed = port_rx.changed() => {
-                if changed.is_err() {
+            changed = wait_for_port_change(&mut port_rx, port) => {
+                if !changed {
                     std::future::pending::<()>().await;
                 }
             }

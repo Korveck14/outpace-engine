@@ -314,6 +314,11 @@ pub struct AceProvider {
     /// must not invite peers to dial us (mirrors `BroadcastState::inbound_peer_port`). `Some`
     /// is the local `peer_port` today, or the mapped external port once #20 lands.
     announce_peer_port: tokio::sync::watch::Receiver<Option<u16>>,
+    /// Keeps the watch channel open when configured via the fixed-port
+    /// [`with_inbound_announce_port`](Self::with_inbound_announce_port) builder so the
+    /// periodic self-announce loop does not observe an immediately closed sender, while
+    /// dropping with the provider once ownership ends.
+    announce_peer_port_tx: Option<Arc<tokio::sync::watch::Sender<Option<u16>>>>,
     default_trackers: Vec<String>,
     bootstrap_peers: Vec<SocketAddrV4>,
     resolve_cache: CatalogResolutionCache,
@@ -378,6 +383,7 @@ impl AceProvider {
             local_descriptors: Default::default(),
             identity,
             announce_peer_port: tokio::sync::watch::channel(None).1,
+            announce_peer_port_tx: None,
             default_trackers: DEFAULT_ACE_TRACKERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_peers: Vec::new(),
             resolve_cache: CatalogResolutionCache::new(RESOLVE_CACHE_TTL),
@@ -463,6 +469,7 @@ impl AceProvider {
             self.bootstrap_peers = policy.endpoints();
             self.default_trackers.clear();
             self.announce_peer_port = tokio::sync::watch::channel(None).1;
+            self.announce_peer_port_tx = None;
             self.reachability = tokio::sync::watch::channel(None).1;
             self.warm_peers = WarmPeerCache::memory();
             self.descriptor_fallback = DescriptorFallback::default();
@@ -537,12 +544,14 @@ impl AceProvider {
     /// broadcast paths advertise the identical endpoint (the mapped external port once #20
     /// lands). `None` disables the self-announce entirely.
     pub fn with_inbound_announce_port(mut self, port: Option<u16>) -> Self {
-        self.announce_peer_port = tokio::sync::watch::channel(if self.peer_policy.is_private() {
+        let resolved = if self.peer_policy.is_private() {
             None
         } else {
             port
-        })
-        .1;
+        };
+        let (tx, rx) = tokio::sync::watch::channel(resolved);
+        self.announce_peer_port = rx;
+        self.announce_peer_port_tx = resolved.map(|_| Arc::new(tx));
         self
     }
 
@@ -555,6 +564,7 @@ impl AceProvider {
     ) -> Self {
         if !self.peer_policy.is_private() {
             self.announce_peer_port = port;
+            self.announce_peer_port_tx = None;
         }
         self
     }

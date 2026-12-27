@@ -215,3 +215,109 @@ async fn replacing_port_cancels_old_round_and_announces_new_port() {
     assert_eq!(*seen_ports.lock().await, vec![8621, 49152]);
     task.abort();
 }
+
+#[tokio::test]
+async fn fixed_port_builder_performs_initial_announce_and_cancels_when_provider_drops() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Mutex, Notify};
+
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 8621)
+        .with_inbound_announce_port(Some(8621));
+    let port_rx = provider.announce_peer_port.clone();
+
+    let started = Arc::new(Notify::new());
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    let dropped_notify = Arc::new(Notify::new());
+    let seen_ports = Arc::new(Mutex::new(Vec::new()));
+
+    struct DropSignal(Arc<AtomicBool>, Arc<Notify>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_one();
+        }
+    }
+
+    let started_cb = started.clone();
+    let dropped_flag_cb = dropped_flag.clone();
+    let dropped_notify_cb = dropped_notify.clone();
+    let seen_ports_cb = seen_ports.clone();
+    let task = tokio::spawn(announce_infohash_periodically_dynamic_with(
+        port_rx,
+        move |port| {
+            let started = started_cb.clone();
+            let dropped_flag = dropped_flag_cb.clone();
+            let dropped_notify = dropped_notify_cb.clone();
+            let seen_ports = seen_ports_cb.clone();
+            async move {
+                let _guard = DropSignal(dropped_flag, dropped_notify);
+                seen_ports.lock().await.push(port);
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        },
+    ));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+        .await
+        .expect("fixed-port builder must keep watch open for initial self-announce");
+    assert_eq!(*seen_ports.lock().await, vec![8621]);
+    assert!(!dropped_flag.load(Ordering::SeqCst));
+
+    // Dropping the provider closes the owned watch sender and cancels the in-flight round.
+    drop(provider);
+    tokio::time::timeout(std::time::Duration::from_secs(1), dropped_notify.notified())
+        .await
+        .expect("dropping the provider must cancel an in-flight self-announce");
+    assert!(dropped_flag.load(Ordering::SeqCst));
+    task.abort();
+}
+
+#[tokio::test]
+async fn repeating_same_port_does_not_cancel_in_flight_self_announce() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let (port_tx, port_rx) = tokio::sync::watch::channel(Some(8621));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let started_cb = started.clone();
+    let release_cb = release.clone();
+    let finished_cb = finished.clone();
+    let attempts_cb = attempts.clone();
+    let task = tokio::spawn(announce_infohash_periodically_dynamic_with(
+        port_rx,
+        move |port| {
+            assert_eq!(port, 8621);
+            let started = started_cb.clone();
+            let release = release_cb.clone();
+            let finished = finished_cb.clone();
+            let attempts = attempts_cb.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                release.notified().await;
+                finished.notify_one();
+            }
+        },
+    ));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+        .await
+        .expect("initial announce round should start");
+
+    // Publishing the identical port value must not cancel or restart the active round.
+    port_tx.send_replace(Some(8621));
+    tokio::task::yield_now().await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(1), finished.notified())
+        .await
+        .expect("active announce round should complete uninterrupted");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    task.abort();
+}
