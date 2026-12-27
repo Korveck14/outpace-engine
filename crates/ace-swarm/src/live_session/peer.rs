@@ -78,7 +78,12 @@ pub(super) async fn peer_worker_with_stats<S>(
                                 );
                                 chunk += 1;
                             }
-                            if let Err(error) = session.send_frame(&request_buf).await {
+                            if let Err(error) = session
+                                .send_frames_until(&request_buf, 15, || {
+                                    piece < request_floor.load(Ordering::Relaxed)
+                                })
+                                .await
+                            {
                                 let reason = PeerLossReason::write(&error);
                                 let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
                                 return;
