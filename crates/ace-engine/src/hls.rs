@@ -433,7 +433,7 @@ impl HlsPackager {
             return Err(st.status);
         }
         if native_access {
-            st.last_access = Some(Instant::now());
+            st.last_access = Some(crate::session::monotonic_now());
         }
         Ok(Self::render_playlist(&st, prefix))
     }
@@ -1070,13 +1070,13 @@ impl HlsPackager {
 
     /// Record native HLS demand before a newly created packager is returned to its caller.
     pub(crate) fn record_native_access(&self) {
-        self.state.lock().unwrap().last_access = Some(Instant::now());
+        self.state.lock().unwrap().last_access = Some(crate::session::monotonic_now());
     }
 
     /// Render a native live playlist with a caller-provided segment route and refresh activity.
     pub fn playlist_with_segment_prefix(&self, segment_prefix: &str) -> String {
         let mut st = self.state.lock().unwrap();
-        st.last_access = Some(Instant::now());
+        st.last_access = Some(crate::session::monotonic_now());
         Self::render_playlist(&st, segment_prefix)
     }
 
@@ -1144,7 +1144,7 @@ impl HlsPackager {
         let mut st = self.state.lock().unwrap();
         let bytes = Self::retained_segment(&st, seq);
         if bytes.is_some() {
-            st.last_access = Some(Instant::now());
+            st.last_access = Some(crate::session::monotonic_now());
         }
         bytes
     }

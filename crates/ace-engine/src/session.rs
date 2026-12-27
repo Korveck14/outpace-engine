@@ -134,7 +134,7 @@ pub struct ClientSnapshot {
 /// Entries are appended in subscription order. There is one entry per live
 /// [`Subscription`], each of which already owns a broadcast receiver, so the registry grows
 /// only with state that exists anyway; reporting is capped separately.
-fn monotonic_now() -> std::time::Instant {
+pub(crate) fn monotonic_now() -> std::time::Instant {
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::time::Instant::now().into_std()
     } else {

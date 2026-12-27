@@ -2049,3 +2049,26 @@ async fn inactive_hls_session_and_packager_are_reaped_together() {
     assert!(m.get("test", "stale-hls").await.is_none());
     assert!(m.get_hls("test", "stale-hls").await.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn paused_clock_recent_hls_access_survives_reaper_sweep() {
+    let m = StreamManager::new(registry());
+    let pkg = m.get_or_start_hls("test", "paused-hls").await.unwrap();
+
+    // Advance virtual time just shy of `grace`, record a native playlist access, then sweep past
+    // the original start time: the consistent Tokio clock keeps both session and packager alive.
+    tokio::time::advance(m.grace - Duration::from_secs(1)).await;
+    let _playlist = pkg.playlist("paused-hls");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    m.reap_idle_at(crate::session::monotonic_now()).await;
+
+    assert!(m.get("test", "paused-hls").await.is_some());
+    assert!(m.get_hls("test", "paused-hls").await.is_some());
+
+    // Once `grace` elapses past that access with no further activity, both retire together.
+    tokio::time::advance(m.grace).await;
+    m.reap_idle_at(crate::session::monotonic_now()).await;
+
+    assert!(m.get("test", "paused-hls").await.is_none());
+    assert!(m.get_hls("test", "paused-hls").await.is_none());
+}
