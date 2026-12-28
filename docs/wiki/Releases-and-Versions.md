@@ -27,7 +27,7 @@ for scope, upgrades and validation limits.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
   (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
-  `1.3.0.md`, `1.4.0.md`, `1.5.0.md`, `1.5.1.md` and `1.6.0.md`).
+  `1.3.0.md`, `1.4.0.md`, `1.5.0.md`, `1.5.1.md`, `1.6.0.md` and `1.7.0.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -62,6 +62,25 @@ build.
 | `X.Y.Z-minimal`, `minimal` | Like `X.Y.Z` and `latest` | amd64, arm64, arm/v7 | Smaller `scratch` image. |
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
+
+## v1.7.0 changes
+
+A minor release with no new settings and no changed defaults. See the
+[1.7.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.7.0.md):
+
+- Stream status and the event feed show how much media the server holds at each stage, in
+  [`cushion`](Playing-Streams#watching-a-streams-status) (#820), and each
+  [peer](Playing-Streams#connected-peers) has `delivery_ms` and `unanswered_timeouts` (#897).
+- An [idle stream](Deployment#idle-streams) ends 30 to 60 seconds after its last viewer leaves,
+  instead of 0 to 30 (#885).
+- With [automatic port mapping](NAT-and-Port-Mapping), Outpace announces the external port the
+  router assigned, and on Linux it finds gateways that don't end in `.1` (#881, #883).
+- Live retries ask only for the missing part of a piece, and peers that keep failing are dialled
+  less often (#893, #895).
+- VOD requests more data ahead and asks another peer when the next piece stalls (#891).
+- UDP tracker requests survive a lost packet, and tracker and DNS answers are reused for a short
+  time (#887, #889).
+- [Traffic totals](Support-Sources-and-Operations#traffic-totals) count each upload once (#878).
 
 ## v1.6.0 changes
 

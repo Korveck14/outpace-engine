@@ -73,7 +73,7 @@ Outpace keeps recently downloaded pieces of each stream so it can serve them to 
 | `OUTPACE_SEED_STORE_BYTES` | 128 MiB | Hard ceiling **per stream**. VOD always uses this cap. |
 | `OUTPACE_SEED_TTL_SECS` | `300` | Safety net that frees a stream's store if nothing owns it any more. |
 
-A stream's store is released when the stream is torn down, about 30 seconds after its last
+A stream's store is released when the stream is torn down, 30 to 60 seconds after its last
 viewer leaves.
 
 (from v1.6.0) `store.seed.max_bytes` changed with `PATCH /properties` applies to stores created afterwards
