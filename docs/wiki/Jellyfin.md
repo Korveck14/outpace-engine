@@ -154,7 +154,7 @@ at a playback URL: that starts or keeps alive a real stream. See
 [Support Sources and Operations](Support-Sources-and-Operations#health-and-status-endpoints).
 
 When the last Jellyfin viewer stops, Jellyfin closes its connection, and Outpace tears the
-stream down after its 30-second grace period.
+stream down, usually 30 to 60 seconds later. See [Idle streams](Deployment#idle-streams).
 
 ## Related pages
 
