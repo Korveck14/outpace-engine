@@ -95,7 +95,8 @@ curl http://127.0.0.1:6878/streams/ace/cid:0123456789abcdef0123456789abcdef01234
 ```
 
 The status shows connected peers, the measured bitrate and how much media the server has
-queued. Closing the player releases the stream about 30 seconds later. To stop it at once:
+queued. Closing the player usually releases the stream 30 to 60 seconds later
+(0 to 30 before v1.7.0). To stop it at once:
 
 ```bash
 curl -X DELETE http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567

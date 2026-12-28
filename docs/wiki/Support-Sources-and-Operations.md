@@ -262,7 +262,7 @@ affect `reachable`, which reports whether a peer has connected inbound.
 - When a broadcast is played on the same engine, the reciprocal uploads of that playback count
   as `played` and the inbound peers served from the broadcast count as `broadcast`, so nothing is
   counted twice.
-- **Unreleased:** when a broadcast starts on a store that a running stream already serves, what inbound
+- (from v1.7.0) When a broadcast starts on a store that a running stream already serves, what inbound
   peers were sent before that moment stays with the stream, as `played` or `seeding`, and what
   they are sent afterwards counts as `broadcast`.
 
