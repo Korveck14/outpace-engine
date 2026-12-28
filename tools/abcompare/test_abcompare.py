@@ -316,7 +316,8 @@ class CaptureTests(unittest.TestCase):
                 with Path(d, 'x.arrivals.csv').open() as f:
                     rows = list(csv.DictReader(f))
                 # No minimum row count: a stalled runner may record nothing in time (#873).
-                self.assertEqual([r for r in rows if float(r['t']) >= duration], [])
+                # Times are rounded to 1 us, so one just inside the limit can equal it.
+                self.assertEqual([r for r in rows if float(r['t']) > duration], [])
                 self.assertEqual(sum(int(r['nbytes']) for r in rows), Path(d, 'x.ts').stat().st_size)
         finally:
             server.shutdown()

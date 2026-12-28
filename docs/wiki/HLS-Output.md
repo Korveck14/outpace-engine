@@ -100,9 +100,10 @@ When a live source stops (the broadcaster ends, or the swarm reaches the end):
 - the playlist ends with `#EXT-X-ENDLIST`, so players play out what they have and stop instead
   of polling forever;
 - the unfinished last segment is dropped;
-- the stream is cleaned up 30 to 60 seconds after the last native HLS request, or within about 30
-  seconds of the last [lease](Playing-Streams#leases) ending. The next request to the URL starts a
-  fresh session.
+- the stream is cleaned up at the first check, made every 30 seconds, that finds no viewer, no
+  active [lease](Playing-Streams#leases) and no native HLS request in the last 30 seconds. For
+  native HLS alone that is 30 to 60 seconds after the last request. The next request to the URL
+  starts a fresh session.
 
 For [support sources](Support-Sources-and-Operations), which restart on their own, HLS clients
 must reopen the playlist URL to join the new run.
