@@ -83,19 +83,63 @@ impl PieceBuffer {
 
         self.bytes[start..end].copy_from_slice(block);
         let covered_before = self.covered_len;
-        for offset in start..end {
-            let mask = 1 << (offset % 8);
-            let covered = &mut self.covered[offset / 8];
-            if *covered & mask == 0 {
-                *covered |= mask;
+        let mut offset = start;
+        // Leading unaligned bits up to the next byte boundary.
+        while offset < end && !offset.is_multiple_of(8) {
+            let mask = 1u8 << (offset % 8);
+            let byte = &mut self.covered[offset / 8];
+            if *byte & mask == 0 {
+                *byte |= mask;
                 self.covered_len += 1;
             }
+            offset += 1;
+        }
+        // Whole byte fast path (covers standard 16 KiB aligned BitTorrent blocks).
+        let full_end = end & !7;
+        for byte in &mut self.covered[offset / 8..full_end / 8] {
+            if *byte != 0xff {
+                self.covered_len += byte.count_zeros() as usize;
+                *byte = 0xff;
+            }
+        }
+        offset = full_end.max(offset);
+        // Trailing unaligned bits.
+        while offset < end {
+            let mask = 1u8 << (offset % 8);
+            let byte = &mut self.covered[offset / 8];
+            if *byte & mask == 0 {
+                *byte |= mask;
+                self.covered_len += 1;
+            }
+            offset += 1;
         }
         Ok(self.covered_len > covered_before)
     }
 
     fn covers(&self, start: usize, end: usize) -> bool {
-        (start..end).all(|offset| self.covered[offset / 8] & (1 << (offset % 8)) != 0)
+        let mut offset = start;
+        while offset < end && !offset.is_multiple_of(8) {
+            if self.covered[offset / 8] & (1u8 << (offset % 8)) == 0 {
+                return false;
+            }
+            offset += 1;
+        }
+        let full_end = end & !7;
+        if offset < full_end
+            && self.covered[offset / 8..full_end / 8]
+                .iter()
+                .any(|&b| b != 0xff)
+        {
+            return false;
+        }
+        offset = full_end.max(offset);
+        while offset < end {
+            if self.covered[offset / 8] & (1u8 << (offset % 8)) == 0 {
+                return false;
+            }
+            offset += 1;
+        }
+        true
     }
 
     fn is_complete(&self) -> bool {
