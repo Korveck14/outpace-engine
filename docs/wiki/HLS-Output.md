@@ -100,8 +100,9 @@ When a live source stops (the broadcaster ends, or the swarm reaches the end):
 - the playlist ends with `#EXT-X-ENDLIST`, so players play out what they have and stop instead
   of polling forever;
 - the unfinished last segment is dropped;
-- about 30 seconds after the last request the stream is cleaned up. The next request to the URL
-  starts a fresh session.
+- the stream is cleaned up 30 to 60 seconds after the last native HLS request, or within about 30
+  seconds of the last [lease](Playing-Streams#leases) ending. The next request to the URL starts a
+  fresh session.
 
 For [support sources](Support-Sources-and-Operations), which restart on their own, HLS clients
 must reopen the playlist URL to join the new run.
@@ -221,7 +222,7 @@ http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234
 - Viewers asking for different languages still share **one download**. Each extra track costs
   one more packager, with its own retained segment window and history. A stream session runs at
   most **four** extra language packagers; later languages get the normal audio. An extra packager
-  stops about 30 seconds after its last viewer's lease ends. Once a source has ended, a language
+  stops within about 30 seconds of its last viewer's lease ending. Once a source has ended, a language
   that has no packager yet gets the normal audio, because a new packager would have nothing left
   to play.
 - A language packager keeps playing the track it started with. If that track disappears from

@@ -445,7 +445,8 @@ can't start streams on your engine. Clients such as curl, apps and the dashboard
 ### Stopping a stream
 
 Closing the player is enough. When no viewer, HLS client or lease is left, the stream is torn
-down after a 30-second grace period, which lets a player reconnect without starting over.
+down, usually 30 to 60 seconds later (see [Idle streams](Deployment#idle-streams)). Until then a
+player can reconnect without starting over.
 
 To stop a stream immediately for **everyone** watching it:
 
@@ -751,7 +752,8 @@ Each `format=json` or HLS request creates a **lease**:
 - `method=stop` ends that lease only. Other viewers keep playing.
 - Leases live in memory, so a restart invalidates them. The app has to request new URLs.
 
-Once no lease or viewer holds a stream, it is torn down after the usual 30-second grace period.
+Once no lease or viewer holds a stream, it is torn down after the usual
+[idle delay](Deployment#idle-streams), 30 to 60 seconds in most cases.
 
 ### What the compatibility API doesn't do
 
