@@ -480,6 +480,8 @@ pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Valu
         "downloaded": peer.downloaded,
         "uploaded": peer.uploaded,
         "connected_ms": u64::try_from(peer.connected_for.as_millis()).unwrap_or(u64::MAX),
+        "delivery_ms": peer.delivery_ms,
+        "unanswered_timeouts": peer.unanswered_timeouts,
     })
 }
 
