@@ -865,32 +865,39 @@ fn parse_proc_net_route_gateway(contents: &str) -> Option<Ipv4Addr> {
 }
 
 /// Best-effort default route discovery for the NAT-PMP path: returns `(local_ip, gateway_ip)`.
-/// On Linux this reads the actual default-route gateway from `/proc/net/route` and queries the
-/// kernel for the local IP routed toward that exact gateway so both addresses come from the same
-/// route/interface; if absent or lacking a gateway (e.g. a point-to-point tunnel), it falls back
-/// to `.1` of the local IPv4 /24 toward `8.8.8.8:80`. Returns `None` for IPv6-only hosts
-/// (NAT-PMP is IPv4-oriented here).
+/// The local address is the one the kernel uses toward the internet. On Linux the gateway comes
+/// from `/proc/net/route` when it is reached from that same address. Otherwise it is assumed to
+/// sit at `.1` of the local IPv4 /24: a policy-routed VPN (such as `wg-quick`) keeps its default
+/// route out of the main table, and the LAN router listed there would map a port on an address
+/// our traffic does not leave from. Returns `None` for IPv6-only hosts (NAT-PMP is
+/// IPv4-oriented here).
 fn default_route() -> Option<(IpAddr, Ipv4Addr)> {
-    #[cfg(target_os = "linux")]
-    if let Some(gateway) = std::fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|contents| parse_proc_net_route_gateway(&contents))
-    {
-        if let Some(local @ IpAddr::V4(_)) = local_ip_toward(IpAddr::V4(gateway)) {
-            return Some((local, gateway));
-        }
-    }
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // A routable public address so the OS picks the default-route interface. No packet is sent.
-    socket.connect("8.8.8.8:80").ok()?;
-    let local = socket.local_addr().ok()?.ip();
-    match local {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Some((IpAddr::V4(v4), Ipv4Addr::new(o[0], o[1], o[2], 1)))
-        }
-        IpAddr::V6(_) => None,
-    }
+    let IpAddr::V4(local) = local_ip_toward(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))? else {
+        return None;
+    };
+    #[cfg(target_os = "linux")]
+    let listed = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|contents| parse_proc_net_route_gateway(&contents));
+    #[cfg(not(target_os = "linux"))]
+    let listed = None;
+    let gateway = choose_gateway(local, listed, |gateway| {
+        local_ip_toward(IpAddr::V4(gateway))
+    });
+    Some((IpAddr::V4(local), gateway))
+}
+
+/// The `listed` gateway when `local` is the address that reaches it, else `.1` of `local`'s /24.
+fn choose_gateway(
+    local: Ipv4Addr,
+    listed: Option<Ipv4Addr>,
+    source_toward: impl Fn(Ipv4Addr) -> Option<IpAddr>,
+) -> Ipv4Addr {
+    let [a, b, c, _] = local.octets();
+    listed
+        .filter(|&gateway| source_toward(gateway) == Some(IpAddr::V4(local)))
+        .unwrap_or(Ipv4Addr::new(a, b, c, 1))
 }
 
 #[cfg(test)]
@@ -1421,5 +1428,25 @@ bad line
 ";
         assert_eq!(parse_proc_net_route_gateway(p2p), None);
         assert_eq!(parse_proc_net_route_gateway(""), None);
+    }
+
+    #[test]
+    fn a_listed_gateway_off_the_internet_route_is_not_used() {
+        let lan = Ipv4Addr::new(192, 168, 1, 20);
+        let router = Ipv4Addr::new(192, 168, 1, 254);
+        assert_eq!(
+            choose_gateway(lan, Some(router), |_| Some(IpAddr::V4(lan))),
+            router
+        );
+        // A policy-routed VPN: traffic leaves from the tunnel, the main table lists the router.
+        let tunnel = Ipv4Addr::new(10, 2, 0, 2);
+        assert_eq!(
+            choose_gateway(tunnel, Some(router), |_| Some(IpAddr::V4(lan))),
+            Ipv4Addr::new(10, 2, 0, 1)
+        );
+        assert_eq!(
+            choose_gateway(lan, None, |_| None),
+            Ipv4Addr::new(192, 168, 1, 1)
+        );
     }
 }
