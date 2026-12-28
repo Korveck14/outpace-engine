@@ -33,7 +33,9 @@ const CURSOR_HEDGE_MAX_DELAY: Duration = Duration::from_secs(4);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn piece_window(piece_length: u64, limit: usize) -> u64 {
-    let max_for_limit = (limit as u64).saturating_mul(2).clamp(MIN_WINDOW, MAX_WINDOW);
+    let max_for_limit = (limit as u64)
+        .saturating_mul(2)
+        .clamp(MIN_WINDOW, MAX_WINDOW);
     if piece_length == 0 {
         return MIN_WINDOW;
     }
