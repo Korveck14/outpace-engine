@@ -205,6 +205,8 @@ impl Continuity {
                 reconnect_pool: false,
                 admitted_upstreams: 0,
                 live_recovery,
+                chunks_per_piece: info.chunks_per_piece(),
+                resumed_pieces: HashSet::new(),
                 reasm,
                 resync: ace_media::mpegts::TsResync::new(),
                 repeats: None,
@@ -514,15 +516,50 @@ impl Continuity {
         }
     }
 
+    /// Delay before hedging the cursor piece. A piece that is at least half complete (and holds
+    /// two chunks or more) waits while its chunks keep coming, so a piece about to complete
+    /// causes no duplicate traffic: until half the ordinary delay after its last chunk, at most
+    /// twice the ordinary delay, and at least 100 ms before the request times out. One that has
+    /// stopped arriving is hedged on time.
+    pub(super) fn effective_cursor_hedge_delay(
+        &self,
+        piece: u64,
+        started: EffectiveInstant,
+        hedge_base: EffectiveInstant,
+        timeout: Duration,
+    ) -> Duration {
+        let base = self
+            .active_peers
+            .hedge_delay(piece, &self.scheduler, timeout);
+        let filled = self.reasm.partial_blocks(piece);
+        if filled < 2 || filled.saturating_mul(2) < usize::from(self.chunks_per_piece) {
+            return base;
+        }
+        let Some(last_chunk) = self
+            .chunk_at
+            .iter()
+            .filter(|(received, ..)| *received == piece)
+            .map(|&(.., at)| at)
+            .max()
+        else {
+            return base;
+        };
+        let remaining_cap = (started + timeout.saturating_sub(Duration::from_millis(100)))
+            .duration_since(hedge_base);
+        (last_chunk + base / 2)
+            .duration_since(hedge_base)
+            .min(base.saturating_mul(2))
+            .min(remaining_cap)
+            .max(base)
+    }
+
     /// Wake at the hedge deadline even when no peer is sending. After the deadline
     /// the regular wake or a peer event can retry admission if no slot was free.
     pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
         let (piece, started, hedge_base) = self.cursor_hedge_request()?;
         let timeout = self.live_recovery.request_timeout();
-        let deadline = hedge_base
-            + self
-                .active_peers
-                .hedge_delay(piece, &self.scheduler, timeout);
+        let deadline =
+            hedge_base + self.effective_cursor_hedge_delay(piece, started, hedge_base, timeout);
         if deadline >= started + timeout {
             return None;
         }

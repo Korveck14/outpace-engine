@@ -42,7 +42,9 @@ fn take_requests(requests: &mut mpsc::Receiver<PeerCommand>) -> Vec<u64> {
     let mut pieces = Vec::new();
     while let Ok(command) = requests.try_recv() {
         match command {
-            PeerCommand::RequestPiece { piece, .. } => pieces.push(piece),
+            PeerCommand::RequestPiece { piece, .. } | PeerCommand::RequestChunks { piece, .. } => {
+                pieces.push(piece)
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
