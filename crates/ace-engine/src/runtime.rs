@@ -1125,8 +1125,12 @@ pub async fn build_runtime(
     // library/test callers, and it runs before any destructive operation.
     prepare_disk_cache_paths(&mut config)?;
     let identity = Arc::new(load_or_create_identity(&config.data_dir)?);
-    // Signed handshakes advertise the port we actually listen on (`p`), not a constant.
-    ace_swarm::engine_profile::set_listen_port(config.peer_listen.port());
+    // Signed handshakes advertise the port we actually listen on (`p`), or 0 when inbound is off.
+    ace_swarm::engine_profile::set_listen_port(if config.enable_inbound {
+        config.peer_listen.port()
+    } else {
+        0
+    });
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
@@ -1873,18 +1877,45 @@ pub async fn mint_broadcast(
 }
 
 async fn propagate_mapped_announce_port(
-    mut mapped_rx: tokio::sync::watch::Receiver<Option<ace_swarm::portmap::MappedEndpoint>>,
+    mapped_rx: tokio::sync::watch::Receiver<Option<ace_swarm::portmap::MappedEndpoint>>,
     announce_tx: tokio::sync::watch::Sender<Option<u16>>,
     local_port: u16,
 ) {
+    propagate_mapped_announce_port_with(
+        mapped_rx,
+        announce_tx,
+        local_port,
+        ace_swarm::engine_profile::set_listen_port,
+    )
+    .await
+}
+
+async fn propagate_mapped_announce_port_with(
+    mut mapped_rx: tokio::sync::watch::Receiver<Option<ace_swarm::portmap::MappedEndpoint>>,
+    announce_tx: tokio::sync::watch::Sender<Option<u16>>,
+    local_port: u16,
+    on_listen_port: impl Fn(u16),
+) {
+    let publish = |port: u16| {
+        on_listen_port(port);
+        announce_tx.send_if_modified(|current| {
+            let next = Some(port);
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
+    };
     loop {
         let port = mapped_rx
             .borrow_and_update()
             .as_ref()
             .map_or(local_port, |endpoint| endpoint.external_port);
-        announce_tx.send_replace(Some(port));
+        publish(port);
         if mapped_rx.changed().await.is_err() {
-            announce_tx.send_replace(Some(local_port));
+            publish(local_port);
             // Keep the sender alive so existing announce loops continue their normal periodic
             // fallback announces after the mapping task has ended.
             return std::future::pending().await;
@@ -1930,7 +1961,7 @@ async fn reachability_status_loop(
                 .as_ref()
                 .map_or(listener_port, |endpoint| endpoint.external_port);
             crate::alog!(
-                "[reachability] HINT: after 10 minutes, no inbound peers or yourip observations; check advertised peer TCP port {advertised_port}: router port forwarding may be missing, a host/VPN/WARP firewall may block inbound connections, or UPnP/NAT-PMP may be disabled or unanswered"
+                "[reachability] HINT: after 10 minutes, no inbound peers; check advertised peer TCP port {advertised_port}: router port forwarding may be missing, a host/VPN/WARP firewall may block inbound connections, or UPnP/NAT-PMP may be disabled or unanswered"
             );
         }
         if let CrossCheck::Mismatch { observed, mapped } = monitor.cross_check(mapped_ip) {
@@ -1976,3 +2007,130 @@ mod tests_shutdown_drain;
 #[cfg(test)]
 #[path = "runtime/tests_task_ownership.rs"]
 mod tests_task_ownership;
+
+#[cfg(test)]
+mod listen_port_tests {
+    use super::propagate_mapped_announce_port_with;
+    use ace_swarm::portmap::MappedEndpoint;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn propagate_mapped_port_updates_and_restores_listen_port() {
+        const LOCAL: u16 = 8621;
+        const EXTERNAL: u16 = 49152;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let (mapped_tx, mapped_rx) = tokio::sync::watch::channel(None);
+        let (announce_tx, mut announce_rx) = tokio::sync::watch::channel(Some(LOCAL));
+        let task = tokio::spawn(propagate_mapped_announce_port_with(
+            mapped_rx,
+            announce_tx,
+            LOCAL,
+            move |port| seen_cb.lock().unwrap().push(port),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Initial `None -> LOCAL` matches the existing value, so announce_rx is not spuriously marked changed.
+        assert!(!announce_rx.has_changed().unwrap());
+
+        mapped_tx
+            .send(Some(MappedEndpoint {
+                external_ip: None,
+                external_port: EXTERNAL,
+                lease_duration: Duration::from_secs(3600),
+                backend: "test",
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while *announce_rx.borrow_and_update() != Some(EXTERNAL) {
+                announce_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        mapped_tx.send(None).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while *announce_rx.borrow_and_update() != Some(LOCAL) {
+                announce_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        mapped_tx
+            .send(Some(MappedEndpoint {
+                external_ip: None,
+                external_port: EXTERNAL + 1,
+                lease_duration: Duration::from_secs(3600),
+                backend: "test",
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while *announce_rx.borrow_and_update() != Some(EXTERNAL + 1) {
+                announce_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(mapped_tx);
+        tokio::time::timeout(Duration::from_secs(1), announce_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*announce_rx.borrow(), Some(LOCAL));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![LOCAL, EXTERNAL, LOCAL, EXTERNAL + 1, LOCAL]
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn propagate_mapped_port_restores_zero_when_inbound_disabled() {
+        const EXTERNAL: u16 = 49200;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let (mapped_tx, mapped_rx) = tokio::sync::watch::channel(None);
+        let (announce_tx, mut announce_rx) = tokio::sync::watch::channel(Some(0));
+        let task = tokio::spawn(propagate_mapped_announce_port_with(
+            mapped_rx,
+            announce_tx,
+            0,
+            move |port| seen_cb.lock().unwrap().push(port),
+        ));
+
+        mapped_tx
+            .send(Some(MappedEndpoint {
+                external_ip: None,
+                external_port: EXTERNAL,
+                lease_duration: Duration::from_secs(3600),
+                backend: "test",
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while *announce_rx.borrow_and_update() != Some(EXTERNAL) {
+                announce_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(mapped_tx);
+        tokio::time::timeout(Duration::from_secs(1), announce_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*announce_rx.borrow(), Some(0));
+        assert_eq!(seen.lock().unwrap().last().copied(), Some(0));
+        task.abort();
+    }
+}

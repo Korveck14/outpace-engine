@@ -374,17 +374,22 @@ The log keeps saying:
 
 ```text
 [reachability] externally reachable: no (0 inbound peer(s) ...)
-[reachability] HINT: after 10 minutes, no inbound peers or yourip observations; check advertised peer TCP port 8621 ...
+[reachability] HINT: after 10 minutes, no inbound peers; check advertised peer TCP port 8621 ...
 ```
 
-Work through these:
+Work through these (this also applies when `yourip` observations appear in the log without any
+inbound peers; replace `8621` below with your configured listener port `OUTPACE_PEER_PORT` and,
+if your router mapped a different external port, test that advertised external port from outside):
 
-1. Is inbound serving on (`OUTPACE_ENABLE_INBOUND` not `0`)? Did you publish `8621:8621/tcp`?
-2. Does the router forward **TCP** 8621 to this machine's port 8621, with the same port on both
-   sides?
-3. Does the host firewall allow inbound TCP 8621?
-4. Test from **outside** your network:
-   `timeout 8 bash -c 'echo > /dev/tcp/<public-ip>/8621' && echo open`.
+1. Is inbound serving on (`OUTPACE_ENABLE_INBOUND` not `0`)? Did you publish your listener port
+   (default `8621:8621/tcp`)?
+2. Does the router forward **TCP** on the advertised external port (default `8621`) to this
+   machine's configured listener port (default `8621`, ideally matching unless automatic port
+   mapping chose a different external port)?
+3. Does the host firewall allow inbound TCP on the configured listener port (default `8621`)?
+4. Test the advertised external port from **outside** your network:
+   `timeout 8 bash -c 'echo > /dev/tcp/<public-ip>/<advertised-port>' && echo open`
+   (for example port `8621`).
 5. A `WARNING ... likely double-NAT / CGNAT` line means your ISP's NAT is in the way.
 6. VPN or WARP? See [NAT and Port Mapping](NAT-and-Port-Mapping#vpns-and-cloudflare-warp).
 7. Outbound proxy active? Nothing is advertised then; see

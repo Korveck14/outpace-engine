@@ -481,11 +481,11 @@ async fn run_port_mapping(
     renewal_loop(active, cfg, endpoint, endpoint_tx, status_tx, shutdown_rx).await;
 }
 
-/// The lease the renewal timers run on: the granted one, or 30 s when the gateway granted an
-/// indefinite (zero) lease.
+/// The lease the renewal timers run on: the granted one, or [`DEFAULT_LEASE_SECONDS`] when the
+/// gateway granted an indefinite (zero) lease (UPnP IGD permanent mapping).
 fn effective_lease(endpoint: &MappedEndpoint) -> Duration {
     if endpoint.lease_duration.is_zero() {
-        Duration::from_secs(30)
+        Duration::from_secs(u64::from(DEFAULT_LEASE_SECONDS))
     } else {
         endpoint.lease_duration
     }
@@ -820,21 +820,84 @@ pub fn local_ip_toward(peer: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|a| a.ip())
 }
 
-/// Best-effort default route discovery for the NAT-PMP path: returns `(local_ip, gateway_ip)`.
-/// The gateway is assumed to sit at `.1` of the local IPv4 /24 — the common home-router layout.
-/// Returns `None` for IPv6-only hosts (NAT-PMP is IPv4-oriented here).
-fn default_route() -> Option<(IpAddr, Ipv4Addr)> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // A routable public address so the OS picks the default-route interface. No packet is sent.
-    socket.connect("8.8.8.8:80").ok()?;
-    let local = socket.local_addr().ok()?.ip();
-    match local {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Some((IpAddr::V4(v4), Ipv4Addr::new(o[0], o[1], o[2], 1)))
+/// Parse the default-route IPv4 gateway from Linux `/proc/net/route` contents.
+///
+/// The kernel prints `Destination`, `Gateway`, and `Mask` as host-endian hexadecimal encodings
+/// of network-order bytes (`__be32` via `%08X`), so `to_ne_bytes()` recovers the octets on
+/// both little-endian and big-endian hosts. Point-to-point routes without `RTF_GATEWAY` or with
+/// an unspecified (`00000000`) gateway are skipped so callers can fall back.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_route_gateway(contents: &str) -> Option<Ipv4Addr> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_GATEWAY: u32 = 0x2;
+
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
         }
-        IpAddr::V6(_) => None,
+        let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        let Ok(gw) = u32::from_str_radix(cols[2], 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        let Ok(mask) = u32::from_str_radix(cols[7], 16) else {
+            continue;
+        };
+        if dest != 0 || mask != 0 || flags & (RTF_UP | RTF_GATEWAY) != (RTF_UP | RTF_GATEWAY) {
+            continue;
+        }
+        let ip = Ipv4Addr::from(gw.to_ne_bytes());
+        if ip.is_unspecified() {
+            continue;
+        }
+        if best.is_none_or(|(best_metric, _)| metric < best_metric) {
+            best = Some((metric, ip));
+        }
     }
+    best.map(|(_, ip)| ip)
+}
+
+/// Best-effort default route discovery for the NAT-PMP path: returns `(local_ip, gateway_ip)`.
+/// The local address is the one the kernel uses toward the internet. On Linux the gateway comes
+/// from `/proc/net/route` when it is reached from that same address. Otherwise it is assumed to
+/// sit at `.1` of the local IPv4 /24: a policy-routed VPN (such as `wg-quick`) keeps its default
+/// route out of the main table, and the LAN router listed there would map a port on an address
+/// our traffic does not leave from. Returns `None` for IPv6-only hosts (NAT-PMP is
+/// IPv4-oriented here).
+fn default_route() -> Option<(IpAddr, Ipv4Addr)> {
+    // A routable public address so the OS picks the default-route interface. No packet is sent.
+    let IpAddr::V4(local) = local_ip_toward(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))? else {
+        return None;
+    };
+    #[cfg(target_os = "linux")]
+    let listed = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|contents| parse_proc_net_route_gateway(&contents));
+    #[cfg(not(target_os = "linux"))]
+    let listed = None;
+    let gateway = choose_gateway(local, listed, |gateway| {
+        local_ip_toward(IpAddr::V4(gateway))
+    });
+    Some((IpAddr::V4(local), gateway))
+}
+
+/// The `listed` gateway when `local` is the address that reaches it, else `.1` of `local`'s /24.
+fn choose_gateway(
+    local: Ipv4Addr,
+    listed: Option<Ipv4Addr>,
+    source_toward: impl Fn(Ipv4Addr) -> Option<IpAddr>,
+) -> Ipv4Addr {
+    let [a, b, c, _] = local.octets();
+    listed
+        .filter(|&gateway| source_toward(gateway) == Some(IpAddr::V4(local)))
+        .unwrap_or(Ipv4Addr::new(a, b, c, 1))
 }
 
 #[cfg(test)]
@@ -1306,5 +1369,84 @@ mod tests {
         assert_eq!(expired.protocol, Some("fake"));
         assert_eq!(expired.last_error, Some("upnp"));
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn effective_lease_treats_zero_as_default_lease_and_preserves_nonzero() {
+        let indefinite = MappedEndpoint {
+            lease_duration: Duration::ZERO,
+            ..test_endpoint(8621)
+        };
+        assert_eq!(
+            effective_lease(&indefinite),
+            Duration::from_secs(u64::from(DEFAULT_LEASE_SECONDS))
+        );
+        let finite = MappedEndpoint {
+            lease_duration: Duration::from_secs(120),
+            ..test_endpoint(8621)
+        };
+        assert_eq!(effective_lease(&finite), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn parse_proc_net_route_gateway_handles_non_dot_one_and_lowest_metric() {
+        let hex_ip = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+        let gw_254 = hex_ip(Ipv4Addr::new(192, 168, 1, 254));
+        let gw_vpn = hex_ip(Ipv4Addr::new(10, 2, 0, 1));
+        let net_local = hex_ip(Ipv4Addr::new(192, 168, 1, 0));
+        let mask_24 = hex_ip(Ipv4Addr::new(255, 255, 255, 0));
+
+        let router_254 = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t00000000\t{gw_254}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             eth0\t{net_local}\t00000000\t0001\t0\t0\t100\t{mask_24}\t0\t0\t0\n"
+        );
+        assert_eq!(
+            parse_proc_net_route_gateway(&router_254),
+            Some(Ipv4Addr::new(192, 168, 1, 254))
+        );
+
+        let multi_default = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             wlan0\t00000000\t{gw_254}\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+             tun0\t00000000\t{gw_vpn}\t0003\t0\t0\t50\t00000000\t0\t0\t0\n"
+        );
+        assert_eq!(
+            parse_proc_net_route_gateway(&multi_default),
+            Some(Ipv4Addr::new(10, 2, 0, 1))
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_route_gateway_skips_p2p_non_default_and_malformed_lines() {
+        let p2p = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
+tun0\t00000000\t00000000\t0003\t0\t0\t10\t00000000\t0\t0\t0
+tun0\t00000000\t0100020A\t0003\t0\t0\t5\t00000080\t0\t0\t0
+bad line
+";
+        assert_eq!(parse_proc_net_route_gateway(p2p), None);
+        assert_eq!(parse_proc_net_route_gateway(""), None);
+    }
+
+    #[test]
+    fn a_listed_gateway_off_the_internet_route_is_not_used() {
+        let lan = Ipv4Addr::new(192, 168, 1, 20);
+        let router = Ipv4Addr::new(192, 168, 1, 254);
+        assert_eq!(
+            choose_gateway(lan, Some(router), |_| Some(IpAddr::V4(lan))),
+            router
+        );
+        // A policy-routed VPN: traffic leaves from the tunnel, the main table lists the router.
+        let tunnel = Ipv4Addr::new(10, 2, 0, 2);
+        assert_eq!(
+            choose_gateway(tunnel, Some(router), |_| Some(IpAddr::V4(lan))),
+            Ipv4Addr::new(10, 2, 0, 1)
+        );
+        assert_eq!(
+            choose_gateway(lan, None, |_| None),
+            Ipv4Addr::new(192, 168, 1, 1)
+        );
     }
 }
