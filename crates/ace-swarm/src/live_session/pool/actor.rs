@@ -632,9 +632,7 @@ impl PoolActor<'_> {
             }
             PoolWake::Gossip(learned) => {
                 self.gossip = None;
-                for (addr, kind) in learned.into_learned() {
-                    self.candidates.learn(addr, kind);
-                }
+                self.candidates.learn_gossip(learned);
                 self.admit_deferred_initial().await;
                 self.maybe_refill(true);
                 WakeOutcome::Continue
@@ -1151,6 +1149,10 @@ impl PoolActor<'_> {
 
     fn on_peer_exchange(&mut self, addr: SocketAddrV4, payload: &[u8]) {
         let advertised = ace_wire::peer_exchange::parse_peer_exchange_detailed(payload);
+        let windows: std::collections::HashMap<_, _> = advertised
+            .iter()
+            .filter_map(|peer| peer.window.map(|window| (peer.addr, window)))
+            .collect();
         let ranked = ace_wire::peer_exchange::rank_by_window_coverage(
             &advertised,
             self.continuity.reasm.next_needed(),
@@ -1158,7 +1160,11 @@ impl PoolActor<'_> {
         let mut learned = false;
         for candidate in ranked {
             if referral_allowed(addr, candidate) {
-                learned |= self.candidates.learn(candidate, CandidateKind::Pex);
+                learned |= self.candidates.learn_with_window(
+                    candidate,
+                    CandidateKind::Pex,
+                    windows.get(&candidate).copied(),
+                );
             }
         }
         if learned {
