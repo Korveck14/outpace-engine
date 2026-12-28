@@ -154,10 +154,22 @@ impl ProbeDelivery {
             .with_piece_trailer(self.info.sig_len as u64)
             .with_source_pubkey(self.info.source_pubkey)
             .with_max_pieces_ahead(1);
-        for chunk in 0..chunks_per_piece {
+        const BATCH_FRAMES: usize = 64;
+        let mut batch = [0u8; BATCH_FRAMES * 15];
+        let mut chunk = 0u16;
+        while chunk < chunks_per_piece {
+            let batch_end = chunks_per_piece.min(chunk.saturating_add(BATCH_FRAMES as u16));
+            let mut offset = 0usize;
+            while chunk < batch_end {
+                batch[offset..offset + 15].copy_from_slice(
+                    &ace_wire::live_codec::chunk_request_frame(piece_index, chunk),
+                );
+                offset += 15;
+                chunk += 1;
+            }
             upstream
                 .session
-                .send(&chunk_request(piece_index, chunk))
+                .send_frame(&batch[..offset])
                 .await
                 .map_err(|_| addr)?;
         }

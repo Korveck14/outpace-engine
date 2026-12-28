@@ -109,18 +109,52 @@ impl LiveSourceAuth {
     }
 }
 
+/// A parsed live-source RSA public key ready for repeated piece verification without
+/// re-parsing DER SubjectPublicKeyInfo and rebuilding big-integer moduli on every piece.
+#[derive(Clone, Debug)]
+pub struct CachedPublicKey(PublicKey);
+
+impl CachedPublicKey {
+    /// Parse a broadcaster's DER SubjectPublicKeyInfo (`pubkey` field in the transport
+    /// descriptor). Returns `None` if the bytes are not a valid RSA public key within the
+    /// accepted modulus bounds.
+    pub fn from_der(pubkey_der: &[u8]) -> Option<Self> {
+        decode_pubkey_der(pubkey_der).map(Self)
+    }
+
+    /// Signature length in bytes (the RSA modulus byte length).
+    pub fn signature_len(&self) -> usize {
+        self.0.size()
+    }
+
+    /// Verify a live-source piece signature against this parsed public key.
+    pub fn verify_piece(&self, payload: &[u8], signature: &[u8]) -> bool {
+        let digest = Sha1::digest(payload);
+        self.0
+            .verify(Pkcs1v15Sign::new::<Sha1>(), &digest, signature)
+            .is_ok()
+    }
+}
+
+/// Parse a broadcaster's DER SubjectPublicKeyInfo into a reusable [`CachedPublicKey`].
+pub fn parse_verify_pubkey(pubkey_der: &[u8]) -> Option<CachedPublicKey> {
+    CachedPublicKey::from_der(pubkey_der)
+}
+
+/// Verify a live-source signature using a pre-parsed [`CachedPublicKey`].
+pub fn verify_piece_with_key(pubkey: &CachedPublicKey, payload: &[u8], signature: &[u8]) -> bool {
+    pubkey.verify_piece(payload, signature)
+}
+
 /// Verify a live-source signature: `payload` is the piece's real content (everything before
 /// the signature tail), `signature` is the trailing bytes, `pubkey_der` is the broadcaster's
 /// DER SubjectPublicKeyInfo (the transport descriptor's `pubkey` field). Scheme: RSASSA-
 /// PKCS1-v1_5 with SHA1 — see the module docs for how this was recovered.
 pub fn verify_piece(pubkey_der: &[u8], payload: &[u8], signature: &[u8]) -> bool {
-    let Some(pubkey) = decode_pubkey_der(pubkey_der) else {
+    let Some(pubkey) = CachedPublicKey::from_der(pubkey_der) else {
         return false;
     };
-    let digest = Sha1::digest(payload);
-    pubkey
-        .verify(Pkcs1v15Sign::new::<Sha1>(), &digest, signature)
-        .is_ok()
+    pubkey.verify_piece(payload, signature)
 }
 
 /// The live-source signature length for a broadcaster's `pubkey` (the transport descriptor's
@@ -384,5 +418,28 @@ w7burR2QqD9OS/n92TGQ2S3yyv5k6oG00re0J44=\n\
                 "piece {idx}: re-signing must match the real engine byte-for-byte"
             );
         }
+    }
+
+    #[test]
+    fn cached_public_key_matches_verify_piece_behavior() {
+        let auth = LiveSourceAuth::from_pkcs1_pem(CAPTURED_SOURCE_PEM).unwrap();
+        let pubkey_der = auth.pubkey_der();
+        let cached = parse_verify_pubkey(&pubkey_der).expect("valid SPKI DER");
+        assert_eq!(cached.signature_len(), auth.signature_len());
+
+        let piece = captured_piece(0);
+        let (payload, sig) = split_piece(&piece, cached.signature_len()).unwrap();
+        assert!(verify_piece_with_key(&cached, payload, sig));
+
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0x01;
+        assert!(!verify_piece_with_key(&cached, &tampered, sig));
+        assert!(!verify_piece_with_key(
+            &cached,
+            payload,
+            &sig[..sig.len() - 1]
+        ));
+        assert!(parse_verify_pubkey(&[]).is_none());
+        assert!(parse_verify_pubkey(&[0x30, 0x00]).is_none());
     }
 }
