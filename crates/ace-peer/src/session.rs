@@ -296,10 +296,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         Ok(())
     }
 
-    /// Send one already encoded, length-prefixed frame, such as
-    /// [`ace_wire::live_codec::live_have_frame`]. The caller owns the framing.
+    /// Send one or more already-encoded, length-prefixed frames concatenated in `frame`,
+    /// such as [`ace_wire::live_codec::live_have_frame`] or batched
+    /// [`ace_wire::live_codec::chunk_request_frame`]s, in a single `write_all`. The caller
+    /// owns the framing.
     pub async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
         with_timeout(self.timeout, self.stream.write_all(frame)).await??;
+        Ok(())
+    }
+
+    /// Send a contiguous buffer of fixed-size, already-encoded wire frames in as few writes
+    /// as the transport accepts, stopping cleanly at the next `frame_len` boundary whenever
+    /// `should_stop()` becomes true. If a short write stops mid-frame while `should_stop()`
+    /// is true, only the remaining bytes of that in-progress frame are completed so stream
+    /// framing stays intact.
+    pub async fn send_frames_until(
+        &mut self,
+        frames: &[u8],
+        frame_len: usize,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Result<()> {
+        debug_assert!(frame_len > 0 && frames.len().is_multiple_of(frame_len));
+        let mut written = 0;
+        while written < frames.len() {
+            if written.is_multiple_of(frame_len) && should_stop() {
+                return Ok(());
+            }
+            let n = with_timeout(self.timeout, self.stream.write(&frames[written..])).await??;
+            if n == 0 {
+                return Err(PeerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write zero byte into writer",
+                )));
+            }
+            written += n;
+            let rem = written % frame_len;
+            if rem != 0 && should_stop() {
+                let tail = frame_len - rem;
+                with_timeout(
+                    self.timeout,
+                    self.stream.write_all(&frames[written..written + tail]),
+                )
+                .await??;
+                return Ok(());
+            }
+        }
         Ok(())
     }
 
@@ -1997,5 +2038,76 @@ async fn connect_enables_tcp_nodelay() {
     drop(accept.await.unwrap());
 }
 
+#[tokio::test]
+async fn send_frame_delivers_concatenated_multi_frame_batch() {
+    use ace_wire::live_codec::{chunk_request, chunk_request_frame};
+
+    let (client, server) = tokio::io::duplex(1024);
+    let mut sender = PeerSession::new(client);
+    let mut receiver = PeerSession::new(server);
+
+    let mut batch = Vec::with_capacity(4 * 15);
+    for chunk in 0..4u16 {
+        batch.extend_from_slice(&chunk_request_frame(99, chunk));
+    }
+    sender.send_frame(&batch).await.unwrap();
+
+    for chunk in 0..4u16 {
+        let msg = receiver.read_message().await.unwrap();
+        assert_eq!(msg, chunk_request(99, chunk));
+    }
+}
+
+#[tokio::test]
+async fn send_frames_until_stops_at_frame_boundary_and_finishes_partial_frame() {
+    use ace_wire::live_codec::{chunk_request, chunk_request_frame};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Capacity 10 forces a partial write mid-frame (15-byte frames).
+    let (client, server) = tokio::io::duplex(10);
+    let mut sender = PeerSession::new(client);
+    let mut receiver = PeerSession::new(server);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_sender = Arc::clone(&stop);
+
+    let mut batch = Vec::with_capacity(4 * 15);
+    for chunk in 0..4u16 {
+        batch.extend_from_slice(&chunk_request_frame(77, chunk));
+    }
+    let send_task = tokio::spawn(async move {
+        sender
+            .send_frames_until(&batch, 15, || stop_sender.load(Ordering::Relaxed))
+            .await
+            .unwrap();
+        // Send a sentinel frame to prove framing stayed intact after early stop.
+        sender
+            .send_frame(&chunk_request_frame(88, 0))
+            .await
+            .unwrap();
+    });
+
+    // Signal stop right away; the first frame may already be partially written (10/15 bytes),
+    // so the sender must finish it cleanly and discard remaining frames of piece 77.
+    stop.store(true, Ordering::Relaxed);
+    let mut seen_77 = 0;
+    loop {
+        let msg = receiver.read_message().await.unwrap();
+        if msg == chunk_request(88, 0) {
+            break;
+        }
+        assert_eq!(msg, chunk_request(77, seen_77));
+        seen_77 += 1;
+    }
+    send_task.await.unwrap();
+    assert!(
+        seen_77 <= 1,
+        "expected at most the in-progress frame before stop, got {seen_77}"
+    );
+}
+
 #[cfg(test)]
 mod receive_bench;
+
+#[cfg(test)]
+mod send_bench;

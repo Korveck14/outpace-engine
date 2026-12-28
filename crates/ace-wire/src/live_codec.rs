@@ -21,6 +21,20 @@ pub fn chunk_request(piece: u32, chunk: u16) -> PeerMessage {
     PeerMessage::Unknown { id: 6, payload }
 }
 
+/// The complete length-prefixed wire frame of [`chunk_request`], built on the stack:
+/// `[len=11 u32 BE][id=6][stream=0 u32 BE][piece u32 BE][chunk u16 BE]`.
+/// Callers can concatenate frames for a piece into one buffer and send them in a single
+/// `write_all` without per-chunk heap allocations.
+pub fn chunk_request_frame(piece: u32, chunk: u16) -> [u8; 15] {
+    let mut frame = [0u8; 15];
+    frame[..4].copy_from_slice(&11u32.to_be_bytes());
+    frame[4] = 6;
+    // frame[5..9] is the stream index, 0.
+    frame[9..13].copy_from_slice(&piece.to_be_bytes());
+    frame[13..15].copy_from_slice(&chunk.to_be_bytes());
+    frame
+}
+
 /// Build Acestream's custom live availability signal (id=4):
 /// payload `[stream u32=0][piece u32]`. This is distinct from standard BT `Have`, whose
 /// payload is only `[piece u32]`.
@@ -223,6 +237,16 @@ mod tests {
     #[test]
     fn non_piece_message_is_none() {
         assert!(LiveChunk::from_message(&PeerMessage::Unchoke).is_none());
+    }
+
+    #[test]
+    fn chunk_request_frame_matches_encoded_chunk_request() {
+        for (piece, chunk) in [(0u32, 0u16), (42, 7), (u32::MAX, u16::MAX)] {
+            assert_eq!(
+                chunk_request_frame(piece, chunk).as_slice(),
+                chunk_request(piece, chunk).encode().as_slice()
+            );
+        }
     }
 
     #[test]

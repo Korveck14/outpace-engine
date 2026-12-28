@@ -75,13 +75,13 @@ pub struct PieceReassembler {
     /// (Acestream live pieces carry a per-piece RSA source signature as their last `sig_len`
     /// bytes; emitting it would inject non-TS bytes at every piece boundary — see B0/note 27).
     piece_trailer: u64,
-    /// Broadcaster's DER SubjectPublicKeyInfo (the transport descriptor's `pubkey` field).
+    /// Parsed broadcaster RSA public key (from the transport descriptor's `pubkey` field).
     /// When set, every completed piece's in-band RSA source signature — its trailing
     /// `piece_trailer` bytes — is verified before the piece is marked complete; a piece that
     /// fails is dropped and never emitted, so unauthenticated peer bytes can't reach the
     /// consumer (B0/note 27). `None` (a bare-infohash stream with no known source key) leaves
     /// verification off, stripping the trailer without authenticating it.
-    verify_pubkey: Option<Vec<u8>>,
+    verify_pubkey: Option<crate::live_auth::CachedPublicKey>,
     /// Largest distance ahead of `next_emit` an incoming piece index may have before it is
     /// rejected. Peers deliver `piece` blocks for untrusted indices, and every new index
     /// allocates a full `piece_length` buffer retained until the intervening pieces arrive; a
@@ -128,10 +128,16 @@ impl PieceReassembler {
     /// An empty or unparseable `pubkey_der` is a no-op (verification stays off) — a bare
     /// infohash carries no source key, so its pieces can only be stripped, not authenticated.
     pub fn with_source_pubkey(mut self, pubkey_der: Vec<u8>) -> Self {
-        if let Some(sig_len) = crate::live_auth::signature_len_from_pubkey_der(&pubkey_der) {
-            self.piece_trailer = (sig_len as u64).min(self.piece_length);
-            self.verify_pubkey = Some(pubkey_der);
+        if let Some(key) = crate::live_auth::CachedPublicKey::from_der(&pubkey_der) {
+            self = self.with_cached_source_pubkey(key);
         }
+        self
+    }
+
+    /// Authenticate every completed piece against an already-parsed broadcaster RSA public key.
+    pub fn with_cached_source_pubkey(mut self, key: crate::live_auth::CachedPublicKey) -> Self {
+        self.piece_trailer = (key.signature_len() as u64).min(self.piece_length);
+        self.verify_pubkey = Some(key);
         self
     }
 
@@ -226,7 +232,7 @@ impl PieceReassembler {
                 let (payload, sig) =
                     crate::live_auth::split_piece(&done.buf, self.piece_trailer as usize)
                         .ok_or(WireError::Invalid("live-source piece trailer split failed"))?;
-                if !crate::live_auth::verify_piece(pubkey, payload, sig) {
+                if !pubkey.verify_piece(payload, sig) {
                     return Err(WireError::SignatureRejected);
                 }
             }

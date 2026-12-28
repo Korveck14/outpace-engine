@@ -263,3 +263,44 @@ fn encoder_empty_and_large_payloads_do_not_grow_the_final_buffer() {
         }
     }
 }
+
+#[test]
+fn stack_live_control_frames_need_no_heap_allocation() {
+    let (req, req_allocs) =
+        measured(|| ace_wire::live_codec::chunk_request_frame(std::hint::black_box(42), 7));
+    assert_eq!(req_allocs, 0);
+    assert_eq!(
+        req.as_slice(),
+        ace_wire::live_codec::chunk_request(42, 7)
+            .encode()
+            .as_slice()
+    );
+
+    let (have, have_allocs) =
+        measured(|| ace_wire::live_codec::live_have_frame(std::hint::black_box(42)));
+    assert_eq!(have_allocs, 0);
+    assert_eq!(
+        have.as_slice(),
+        ace_wire::live_codec::live_have(42).encode().as_slice()
+    );
+}
+
+#[test]
+fn cached_pubkey_avoids_per_piece_der_parse_allocations() {
+    let auth = ace_wire::live_auth::LiveSourceAuth::generate();
+    let pubkey_der = auth.pubkey_der();
+    let cached = ace_wire::live_auth::parse_verify_pubkey(&pubkey_der).expect("valid SPKI DER");
+    let payload = [0x47u8; 188];
+    let sig = auth.sign(&payload);
+
+    let (ok_uncached, uncached_allocs) =
+        measured(|| ace_wire::live_auth::verify_piece(&pubkey_der, &payload, &sig));
+    let (ok_cached, cached_allocs) =
+        measured(|| ace_wire::live_auth::verify_piece_with_key(&cached, &payload, &sig));
+    assert!(ok_uncached);
+    assert!(ok_cached);
+    assert!(
+        cached_allocs < uncached_allocs,
+        "expected cached verification to allocate fewer times than uncached DER parsing: cached={cached_allocs} uncached={uncached_allocs}"
+    );
+}
