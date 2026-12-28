@@ -131,9 +131,7 @@ pub struct ClientSnapshot {
     pub outputs: Outputs,
 }
 
-/// Entries are appended in subscription order. There is one entry per live
-/// [`Subscription`], each of which already owns a broadcast receiver, so the registry grows
-/// only with state that exists anyway; reporting is capped separately.
+/// Tokio's clock inside a runtime, so tests that pause time also move the idle timer.
 pub(crate) fn monotonic_now() -> std::time::Instant {
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::time::Instant::now().into_std()
@@ -142,6 +140,9 @@ pub(crate) fn monotonic_now() -> std::time::Instant {
     }
 }
 
+/// Entries are appended in subscription order. There is one entry per live
+/// [`Subscription`], each of which already owns a broadcast receiver, so the registry grows
+/// only with state that exists anyway; reporting is capped separately.
 struct ClientRegistry {
     next_id: u64,
     entries: Vec<(u64, ClientInfo)>,
