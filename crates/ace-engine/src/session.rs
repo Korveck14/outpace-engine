@@ -131,13 +131,32 @@ pub struct ClientSnapshot {
     pub outputs: Outputs,
 }
 
+/// Tokio's clock inside a runtime, so tests that pause time also move the idle timer.
+pub(crate) fn monotonic_now() -> std::time::Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        std::time::Instant::now()
+    }
+}
+
 /// Entries are appended in subscription order. There is one entry per live
 /// [`Subscription`], each of which already owns a broadcast receiver, so the registry grows
 /// only with state that exists anyway; reporting is capped separately.
-#[derive(Default)]
 struct ClientRegistry {
     next_id: u64,
     entries: Vec<(u64, ClientInfo)>,
+    idle_since: Option<std::time::Instant>,
+}
+
+impl Default for ClientRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            entries: Vec::new(),
+            idle_since: Some(monotonic_now()),
+        }
+    }
 }
 
 /// Most chunks the pump publishes back to back (its source never waiting) before it reads the
@@ -262,6 +281,9 @@ impl Drop for Subscription {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = clients.entries.iter().position(|(id, _)| *id == self.id) {
             clients.entries.remove(index);
+            if clients.entries.is_empty() {
+                clients.idle_since = Some(monotonic_now());
+            }
         }
     }
 }
@@ -298,6 +320,7 @@ impl StreamSession {
         let metadata = source.metadata();
         let resolution = source.resolution();
         let live_stats = source.stats_handle();
+        let has_live_stats = live_stats.is_some();
         let playback_state = source.playback_state();
         // Media handles must not keep a completed source's output channel alive.
         // The pump is the sole strong sender; late subscriptions observe EOF.
@@ -345,7 +368,9 @@ impl StreamSession {
                     if *cancel.borrow() {
                         break;
                     }
-                    *pump_stats.lock().await = source.stats();
+                    if !has_live_stats {
+                        *pump_stats.lock().await = source.stats();
+                    }
                     if *cancel.borrow() {
                         break;
                     }
@@ -451,6 +476,7 @@ impl StreamSession {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let id = clients.next_id;
         clients.next_id += 1;
+        clients.idle_since = None;
         clients.entries.push((
             id,
             ClientInfo {
@@ -488,6 +514,19 @@ impl StreamSession {
     pub fn subscriber_count(&self) -> u64 {
         let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         clients.entries.len() as u64
+    }
+
+    /// How long this session has had zero live subscribers, measured at `now`.
+    pub(crate) fn idle_for(&self, now: std::time::Instant) -> std::time::Duration {
+        let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if !clients.entries.is_empty() {
+            return std::time::Duration::ZERO;
+        }
+        clients
+            .idle_since
+            .map_or(std::time::Duration::ZERO, |since| {
+                now.saturating_duration_since(since)
+            })
     }
 
     /// The subscriber count and up to [`CLIENT_LIST_CAP`] client entries, read together.
@@ -1138,5 +1177,64 @@ mod tests {
         drop(held);
         let sample = waiting.await.unwrap().expect("sampled");
         assert_eq!((sample.downloaded, sample.uploaded), (1_500, 150));
+    }
+
+    #[tokio::test]
+    async fn live_stats_source_skips_redundant_per_chunk_stats_polling() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct LiveStatsReader;
+        impl crate::provider::StatsReader for LiveStatsReader {
+            fn snapshot(&self) -> SourceStats {
+                SourceStats {
+                    downloaded: 42,
+                    ..SourceStats::default()
+                }
+            }
+        }
+        struct CountingLiveSource {
+            remaining: usize,
+            stats_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl TsSource for CountingLiveSource {
+            async fn next(&mut self) -> Option<Bytes> {
+                if self.remaining == 0 {
+                    return None;
+                }
+                self.remaining -= 1;
+                Some(Bytes::from_static(&[0x47; 188]))
+            }
+            fn stats(&self) -> SourceStats {
+                self.stats_calls.fetch_add(1, Ordering::SeqCst);
+                SourceStats::default()
+            }
+            fn stats_handle(&self) -> Option<StatsHandle> {
+                Some(Arc::new(LiveStatsReader))
+            }
+        }
+
+        let stats_calls = Arc::new(AtomicUsize::new(0));
+        let session = StreamSession::start(
+            Box::new(CountingLiveSource {
+                remaining: 8,
+                stats_calls: stats_calls.clone(),
+            }),
+            16,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.source_ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.stats().await.downloaded, 42);
+        assert_eq!(
+            stats_calls.load(Ordering::SeqCst),
+            0,
+            "pump must not poll TsSource::stats() when a live StatsHandle is provided"
+        );
+        assert!(session.stop().await);
     }
 }

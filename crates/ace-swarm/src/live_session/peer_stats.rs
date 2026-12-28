@@ -12,7 +12,7 @@
 use super::support::read_trailing_edge;
 use ace_wire::message::PeerMessage;
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,11 @@ pub struct PeerSnapshot {
     /// Media bytes queued to the peer by reciprocal serving.
     pub uploaded: u64,
     pub connected_for: Duration,
+    /// EWMA request-to-completion time for clean unhedged live pieces in milliseconds, or `None`
+    /// before this peer has completed one.
+    pub delivery_ms: Option<u64>,
+    /// Consecutive request timeouts without a new chunk from this peer.
+    pub unanswered_timeouts: u32,
 }
 
 const PEER_UNCHOKED: u8 = 1;
@@ -104,6 +109,8 @@ pub(crate) struct PeerStats {
     max_piece: AtomicU64,
     flags: AtomicU8,
     origin: AtomicU8,
+    delivery_ms: AtomicU64,
+    unanswered_timeouts: AtomicU32,
 }
 
 impl PeerStats {
@@ -123,6 +130,8 @@ impl PeerStats {
                 0
             }),
             origin: AtomicU8::new(0),
+            delivery_ms: AtomicU64::new(0),
+            unanswered_timeouts: AtomicU32::new(0),
         }
     }
 
@@ -200,6 +209,14 @@ impl PeerStats {
         self.set_flag(AM_UNCHOKED, on);
     }
 
+    pub(crate) fn set_delivery_ms(&self, ms: u64) {
+        self.delivery_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_unanswered_timeouts(&self, count: u32) {
+        self.unanswered_timeouts.store(count, Ordering::Relaxed);
+    }
+
     /// Record how the connection came about; called once, right after admission.
     pub(crate) fn set_origin(&self, direction: PeerDirection, source: PeerSource) {
         let source = match source {
@@ -247,6 +264,11 @@ impl PeerStats {
             downloaded: self.downloaded.load(Ordering::Relaxed),
             uploaded: self.uploaded.load(Ordering::Relaxed),
             connected_for: now.saturating_duration_since(self.connected_at),
+            delivery_ms: match self.delivery_ms.load(Ordering::Relaxed) {
+                0 => None,
+                ms => Some(ms),
+            },
+            unanswered_timeouts: self.unanswered_timeouts.load(Ordering::Relaxed),
         }
     }
 }
@@ -696,6 +718,27 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_reports_delivery_ms_and_unanswered_timeouts() {
+        let table = PeerTable::new();
+        let entry = table.register(facts(8621));
+        let initial = table.snapshot();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].delivery_ms, None);
+        assert_eq!(initial[0].unanswered_timeouts, 0);
+
+        entry.stats().set_delivery_ms(185);
+        entry.stats().set_unanswered_timeouts(2);
+        let updated = table.snapshot();
+        assert_eq!(updated[0].delivery_ms, Some(185));
+        assert_eq!(updated[0].unanswered_timeouts, 2);
+
+        entry.stats().set_unanswered_timeouts(0);
+        let recovered = table.snapshot();
+        assert_eq!(recovered[0].delivery_ms, Some(185));
+        assert_eq!(recovered[0].unanswered_timeouts, 0);
     }
 
     /// Bounded admission benchmark: register and drop one peer against a table already holding

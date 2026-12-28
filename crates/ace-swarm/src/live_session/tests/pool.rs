@@ -2954,7 +2954,7 @@ async fn withheld_receipt_count_without_assembled_piece_stays_requestable() {
     let retry = commands.try_recv();
     shutdown_peer_runtimes(&mut peers).await;
     assert!(
-        matches!(retry, Ok(PeerCommand::RequestPiece { piece: 7, .. })),
+        matches!(retry, Ok(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1]),
         "an unassembled piece must not be remembered as complete while output is withheld: {retry:?}"
     );
 }
@@ -3069,7 +3069,7 @@ async fn receipt_count_without_assembled_piece_stays_requestable_after_startup()
     let retry = commands.try_recv();
     shutdown_peer_runtimes(&mut peers).await;
     assert!(
-        matches!(retry, Ok(PeerCommand::RequestPiece { piece: 7, .. })),
+        matches!(retry, Ok(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1]),
         "an unassembled piece must stay requestable after startup: {retry:?}"
     );
 }
@@ -3115,10 +3115,10 @@ async fn timed_out_piece_without_eligible_peer_retries_on_unchoke_and_keeps_part
     shutdown_peer_runtimes(&mut peers).await;
     assert!(matches!(
         retry,
-        Ok(PeerCommand::RequestPiece {
+        Ok(PeerCommand::RequestChunks {
             piece: 7,
-            chunks_per_piece: 2
-        })
+            ref chunks,
+        }) if chunks == &[1]
     ));
     c.reasm.add_block(7, 4, &[5, 6, 7, 8]).unwrap();
     assert!(c.note_chunk(7, 1, 2));
@@ -3851,5 +3851,144 @@ async fn adaptive_cursor_hedge_rehedge_waits_full_delay_after_timeout_retransmit
     assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
     assert_eq!(c.cursor_hedges, 2);
 
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+#[tokio::test]
+async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
+    let mut stream_info = info();
+    stream_info.piece_length = 4 * 16_384;
+    stream_info.chunk_length = 16_384;
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 2,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&stream_info, 7, 8, 1, policy);
+    let addr1 = "127.0.0.1:1".parse().unwrap();
+    let addr2 = "127.0.0.1:2".parse().unwrap();
+    let (peer1, mut cmd1) = test_pool_peer(addr1);
+    let (peer2, mut cmd2) = test_pool_peer(addr2);
+    let mut peers = BTreeMap::from([(1, peer1), (2, peer2)]);
+    c.register_active_peer(1, addr1, live_pos(7, 8));
+    c.register_active_peer(2, addr2, live_pos(7, 8));
+    c.set_peer_unchoked(1, true);
+    c.set_peer_unchoked(2, true);
+    advance_pool_requests(&mut peers, &mut c, 4).await;
+    // Drain initial full-piece requests.
+    while cmd1.try_recv().is_ok() {}
+    while cmd2.try_recv().is_ok() {}
+
+    // Record 2 of 4 chunks (chunks 0 and 2) on cursor piece 7.
+    c.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
+    c.reasm.add_block(7, 2 * 16_384, &[0xbb; 16_384]).unwrap();
+
+    let started = c.requested_at[&7];
+    let timeout = policy.request_timeout();
+    let base = c.active_peers.hedge_delay(7, &c.scheduler, timeout);
+    assert_eq!(base, Duration::from_millis(750));
+    // Half complete, but its chunks stopped early: hedged on time.
+    c.note_peer_chunk(1, 7, started + Duration::from_millis(200));
+    assert_eq!(
+        c.effective_cursor_hedge_delay(7, started, started, timeout),
+        base
+    );
+    // Still arriving: the hedge waits until half the ordinary delay after the last chunk.
+    c.note_peer_chunk(1, 7, started + Duration::from_millis(600));
+    let effective = c.effective_cursor_hedge_delay(7, started, started, timeout);
+    assert_eq!(effective, Duration::from_millis(975));
+    // A follow-up hedge after an initial hedge (with a measured fast backup giving base < timeout/2)
+    // must cap the longer delay against the remaining request lifetime (`started + timeout - 100 ms`),
+    // so it is postponed without being suppressed.
+    let mut measured_info = info();
+    measured_info.piece_length = 4 * 16_384;
+    measured_info.chunk_length = 16_384;
+    let (mut measured, _) = Continuity::fresh(&measured_info, 7, 8, 1, policy);
+    measured.register_active_peer(1, addr1, live_pos(7, 9));
+    measured.register_active_peer(2, addr2, live_pos(7, 9));
+    measured.set_peer_unchoked(1, true);
+    measured.set_peer_unchoked(2, true);
+    // Record 250 ms delivery samples on both peers so `hedge_delay` returns 500 ms (< timeout / 2).
+    assert!(measured.active_peers.claim(1, 9, &mut measured.scheduler));
+    measured
+        .active_peers
+        .note_delivery(1, 9, Duration::from_millis(250));
+    measured.active_peers.complete_everywhere(9);
+    assert!(measured.active_peers.claim(2, 8, &mut measured.scheduler));
+    measured
+        .active_peers
+        .note_delivery(2, 8, Duration::from_millis(250));
+    measured.active_peers.complete_everywhere(8);
+    assert!(measured.active_peers.claim(1, 7, &mut measured.scheduler));
+    measured.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
+    measured
+        .reasm
+        .add_block(7, 16_384, &[0xbb; 16_384])
+        .unwrap();
+    let measured_base = measured
+        .active_peers
+        .hedge_delay(7, &measured.scheduler, timeout);
+    assert_eq!(measured_base, Duration::from_millis(500));
+    let followup_base = started + Duration::from_millis(750);
+    measured.note_peer_chunk(1, 7, started + Duration::from_millis(1_200));
+    let followup_delay = measured.effective_cursor_hedge_delay(7, started, followup_base, timeout);
+    assert_eq!(
+        followup_delay,
+        Duration::from_millis(650),
+        "follow-up hedge delay from +750ms must cap at started + timeout - 100ms (650ms)"
+    );
+    // The cap also wins over the ordinary delay, while enough time is left for a backup.
+    let late_base = started + Duration::from_millis(1_000);
+    assert_eq!(
+        measured.effective_cursor_hedge_delay(7, started, late_base, timeout),
+        Duration::from_millis(400)
+    );
+    let last_base = started + Duration::from_millis(1_300);
+    assert_eq!(
+        measured.effective_cursor_hedge_delay(7, started, last_base, timeout),
+        measured_base
+    );
+    // At base delay, hedge must NOT fire yet.
+    retransmit_stalled_requests(&mut peers, &mut c, 4, (started + base).0).await;
+    assert!(cmd1.try_recv().is_err() && cmd2.try_recv().is_err());
+
+    // At effective delay, cursor hedge fires requesting ONLY the 2 missing chunks [1, 3].
+    retransmit_stalled_requests(&mut peers, &mut c, 4, (started + effective).0).await;
+    let hedged = cmd1.try_recv().ok().or_else(|| cmd2.try_recv().ok());
+    assert!(
+        matches!(
+            hedged,
+            Some(PeerCommand::RequestChunks { piece: 7, ref chunks }) if chunks == &[1, 3]
+        ),
+        "expected missing-only RequestChunks([1, 3]), got {hedged:?}"
+    );
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+/// A piece the reassembler holds but the scheduler does not know about is completed there, not
+/// picked again on every pass and dropped without a request.
+#[tokio::test]
+async fn a_held_piece_the_scheduler_missed_is_completed_instead_of_picked_again() {
+    let mut stream_info = info();
+    stream_info.piece_length = 2 * 16_384;
+    stream_info.chunk_length = 16_384;
+    let (mut c, _) = Continuity::fresh(&stream_info, 7, 8, 1, default_live_recovery());
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let (peer, mut commands) = test_pool_peer(addr);
+    let mut peers = BTreeMap::from([(1, peer)]);
+    c.register_active_peer(1, addr, live_pos(7, 8));
+    c.set_peer_unchoked(1, true);
+    c.reasm.add_block(8, 0, &[0xaa; 16_384]).unwrap();
+    c.reasm.add_block(8, 16_384, &[0xbb; 16_384]).unwrap();
+    assert!(!c.scheduler.is_completed(8));
+
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+
+    assert!(c.scheduler.is_completed(8));
+    assert!(!c.active_peers.has_in_flight(1, 8));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PeerCommand::RequestPiece { piece: 7, .. })
+    ));
+    assert!(commands.try_recv().is_err());
     shutdown_peer_runtimes(&mut peers).await;
 }

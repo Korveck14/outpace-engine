@@ -480,6 +480,8 @@ pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Valu
         "downloaded": peer.downloaded,
         "uploaded": peer.uploaded,
         "connected_ms": u64::try_from(peer.connected_for.as_millis()).unwrap_or(u64::MAX),
+        "delivery_ms": peer.delivery_ms,
+        "unanswered_timeouts": peer.unanswered_timeouts,
     })
 }
 
@@ -700,12 +702,17 @@ fn ace_normalization_error(error: crate::audio_normalize::PlaybackWaitError) -> 
     }
 }
 
+enum MediaEvent {
+    Event(StreamEvent),
+    Lagged,
+}
+
 // Source failures must wake an idle body independently of pump cleanup. Raw
 // sources have no watch channel and retain their existing media-only wait.
 async fn next_media_event(
     sub: &mut crate::session::Subscription,
     state: &mut Option<crate::audio_normalize::PlaybackStateHandle>,
-) -> Result<Option<StreamEvent>, crate::audio_normalize::Failure> {
+) -> Result<Option<MediaEvent>, crate::audio_normalize::Failure> {
     use crate::audio_normalize::{Failure, PlaybackPhase};
     loop {
         if let Some(state) = state.as_ref() {
@@ -740,8 +747,8 @@ async fn next_media_event(
             }
         }
         return match event {
-            Ok(event) => Ok(Some(event)),
-            Err(RecvError::Lagged(_)) => Ok(Some(StreamEvent::Discontinuity)),
+            Ok(event) => Ok(Some(MediaEvent::Event(event))),
+            Err(RecvError::Lagged(_)) => Ok(Some(MediaEvent::Lagged)),
             Err(RecvError::Closed) => Ok(None),
         };
     }
@@ -777,16 +784,19 @@ pub(super) async fn stream_session_response(
             }
             loop {
                 match next_media_event(&mut sub, &mut state).await {
-                    Ok(Some(
+                    Ok(Some(MediaEvent::Event(
                         StreamEvent::Data(chunk) | StreamEvent::NormalizedData { bytes: chunk, .. },
-                    )) => {
+                    ))) => {
                         let out = gate.push(&chunk);
                         if out.is_empty() {
                             continue;
                         }
                         return Some((Ok(Bytes::from(out)), (sub, gate, state, false)));
                     }
-                    Ok(Some(StreamEvent::Discontinuity)) => reset_stream_keyframe_gate(&mut gate),
+                    Ok(Some(MediaEvent::Event(StreamEvent::Discontinuity))) => {
+                        gate.rearm_for_discontinuity();
+                    }
+                    Ok(Some(MediaEvent::Lagged)) => reset_stream_keyframe_gate(&mut gate),
                     Ok(None) => return None,
                     Err(reason) => {
                         return Some((
@@ -844,12 +854,13 @@ pub(super) async fn ace_stream_session_response(
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)) => return None,
                     changed = cancel.changed() => { if changed.is_err() || *cancel.borrow() { return None; } },
                     event = next_media_event(&mut sub,&mut state) => match event {
-                        Ok(Some(StreamEvent::Data(chunk) | StreamEvent::NormalizedData { bytes: chunk, .. })) => {
+                        Ok(Some(MediaEvent::Event(StreamEvent::Data(chunk) | StreamEvent::NormalizedData { bytes: chunk, .. }))) => {
                             let out = gate.push(&chunk);
                             if out.is_empty() { continue; }
                             return Some((Ok(Bytes::from(out)),(sub,gate,cancel,expires_at,direct_lease,state,false)));
                         }
-                        Ok(Some(StreamEvent::Discontinuity)) => reset_stream_keyframe_gate(&mut gate),
+                        Ok(Some(MediaEvent::Event(StreamEvent::Discontinuity))) => gate.rearm_for_discontinuity(),
+                        Ok(Some(MediaEvent::Lagged)) => reset_stream_keyframe_gate(&mut gate),
                         Ok(None) => return None,
                         Err(reason) => return Some((Err(normalization_body_error(reason)),(sub,gate,cancel,expires_at,direct_lease,state,true))),
                     }
@@ -1118,7 +1129,10 @@ mod normalization_tests {
         session.stop().await;
         assert!(matches!(
             result,
-            Ok(Some(StreamEvent::NormalizedData { generation: 2, .. }))
+            Ok(Some(MediaEvent::Event(StreamEvent::NormalizedData {
+                generation: 2,
+                ..
+            })))
         ));
     }
 

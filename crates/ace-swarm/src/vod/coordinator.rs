@@ -17,15 +17,41 @@ use tokio::{
     time::Instant,
 };
 
-const WINDOW: u64 = 4;
-const REQUESTS: usize = 8;
+/// In-flight piece window byte budget (16 MiB) for windows above [`MIN_WINDOW`]. Pieces of up to
+/// 2 MiB can use all of [`MAX_WINDOW`].
+const MAX_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+/// Every piece size keeps four pieces in flight, so four peers can each fetch one.
+const MIN_WINDOW: u64 = 4;
+const MAX_WINDOW: u64 = 8;
+const REQUESTS: usize = 32;
 const ATTEMPTS: u8 = 3;
 const PIECE_DEADLINE: Duration = Duration::from_secs(120);
+/// Wait at most this long without block progress on the head-of-line cursor piece before
+/// hedging it onto an idle peer.
+const CURSOR_HEDGE_MAX_DELAY: Duration = Duration::from_secs(4);
+/// Maximum time spent sending best-effort `Cancel` frames when a hedged worker loses a race.
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn piece_window(piece_length: u64, limit: usize) -> u64 {
+    let max_for_limit = (limit as u64)
+        .saturating_mul(2)
+        .clamp(MIN_WINDOW, MAX_WINDOW);
+    if piece_length == 0 {
+        return MIN_WINDOW;
+    }
+    (MAX_WINDOW_BYTES / piece_length).clamp(MIN_WINDOW, max_for_limit)
+}
+
+fn cursor_hedge_delay(timeouts: VodTimeouts) -> Duration {
+    CURSOR_HEDGE_MAX_DELAY.min(timeouts.block_progress / 2)
+}
 
 #[derive(Default)]
 struct Availability {
     unchoked: bool,
     bits: Option<Vec<u8>>,
+    /// Most recent timestamp of a job start or new unique block progress on this worker.
+    last_progress: Option<Instant>,
 }
 impl Availability {
     fn has(&self, piece: u64) -> bool {
@@ -67,6 +93,11 @@ struct Job {
     generation: u64,
 }
 #[derive(Clone, Copy)]
+enum WorkerCommand {
+    Fetch(Job),
+    Cancel(u64),
+}
+#[derive(Clone, Copy)]
 enum Failure {
     Peer,
     Hash,
@@ -74,24 +105,28 @@ enum Failure {
 struct Completion {
     worker: u64,
     job: Job,
-    bytes: Bytes,
+    /// `Some(bytes)` when the piece verified; `None` when a `Cancel` completed and the worker is
+    /// idle again.
+    bytes: Option<Bytes>,
 }
 struct Worker {
     address: usize,
-    commands: mpsc::Sender<Job>,
+    commands: mpsc::Sender<WorkerCommand>,
     state: Arc<Mutex<Availability>>,
     job: Option<Job>,
 }
 struct Credit {
     attempts: Vec<u8>,
-    owner: Option<u64>,
+    owners: Vec<u64>,
+    last_hedge_at: Option<Instant>,
     bytes: Option<Bytes>,
 }
 impl Credit {
     fn new(peers: usize) -> Self {
         Self {
             attempts: vec![0; peers],
-            owner: None,
+            owners: Vec::new(),
+            last_hedge_at: None,
             bytes: None,
         }
     }
@@ -164,6 +199,8 @@ pub(super) async fn download_with_network_policy(
     let mut next_worker = 0u64;
     let mut round_robin = 0u64;
     let limit = concurrency.clamp(1, 4);
+    let window = piece_window(info.piece_length, limit);
+    let hedge_delay = cursor_hedge_delay(timeouts);
     let outcome = loop {
         if cursor == end {
             break Ok(());
@@ -184,7 +221,7 @@ pub(super) async fn download_with_network_policy(
             cursor += 1;
             continue;
         }
-        for piece in cursor..end.min(cursor.saturating_add(WINDOW)) {
+        for piece in cursor..end.min(cursor.saturating_add(window)) {
             credits
                 .entry(piece)
                 .or_insert_with(|| Credit::new(peers.len()));
@@ -205,7 +242,7 @@ pub(super) async fn download_with_network_policy(
             };
             let id = next_worker;
             next_worker += 1;
-            let (commands, receiver) = mpsc::channel(1);
+            let (commands, receiver) = mpsc::channel(4);
             let state = Arc::new(Mutex::new(Availability::default()));
             let worker_info = info.clone();
             let worker_state = state.clone();
@@ -241,7 +278,7 @@ pub(super) async fn download_with_network_policy(
             );
         }
         for (&piece, credit) in &mut credits {
-            if credit.owner.is_some() || credit.bytes.is_some() {
+            if !credit.owners.is_empty() || credit.bytes.is_some() {
                 continue;
             }
             let eligible = workers
@@ -260,11 +297,67 @@ pub(super) async fn download_with_network_policy(
                 generation += 1;
                 let job = Job { piece, generation };
                 let worker = workers.get_mut(&id).unwrap();
-                if worker.commands.try_send(job).is_ok() {
+                if worker.commands.try_send(WorkerCommand::Fetch(job)).is_ok() {
                     credit.attempts[worker.address] += 1;
-                    credit.owner = Some(id);
+                    credit.owners.push(id);
+                    worker.state.lock().unwrap().last_progress = Some(Instant::now());
                     worker.job = Some(job);
                     round_robin = id + 1;
+                }
+            }
+        }
+        // Straggler hedge for the head-of-line cursor piece: if its sole owner has made no
+        // block progress for `hedge_delay`, assign a second idle peer and cancel the loser
+        // once the first verified copy arrives.
+        let mut hedge_wake_at: Option<Instant> = None;
+        if !hedge_delay.is_zero() {
+            if let Some(frontier) = credits.get_mut(&cursor) {
+                if frontier.bytes.is_none() && frontier.owners.len() == 1 {
+                    let primary_id = frontier.owners[0];
+                    let eligible_hedge = workers
+                        .iter()
+                        .filter(|(&id, worker)| {
+                            let state = worker.state.lock().unwrap();
+                            id != primary_id
+                                && worker.job.is_none()
+                                && state.unchoked
+                                && state.has(cursor)
+                                && !banned[worker.address]
+                                && frontier.attempts[worker.address] < ATTEMPTS
+                        })
+                        .min_by_key(|(&id, worker)| {
+                            (frontier.attempts[worker.address], id < round_robin, id)
+                        })
+                        .map(|(&id, _)| id);
+                    if let Some(hedge_id) = eligible_hedge {
+                        let now = Instant::now();
+                        let primary_progress = workers
+                            .get(&primary_id)
+                            .and_then(|w| w.state.lock().unwrap().last_progress)
+                            .unwrap_or(now);
+                        let stall_due = primary_progress + hedge_delay;
+                        let backoff_due = frontier
+                            .last_hedge_at
+                            .map_or(stall_due, |last| (last + hedge_delay).max(stall_due));
+                        if now >= backoff_due {
+                            generation += 1;
+                            let job = Job {
+                                piece: cursor,
+                                generation,
+                            };
+                            let worker = workers.get_mut(&hedge_id).unwrap();
+                            if worker.commands.try_send(WorkerCommand::Fetch(job)).is_ok() {
+                                frontier.attempts[worker.address] += 1;
+                                frontier.owners.push(hedge_id);
+                                frontier.last_hedge_at = Some(now);
+                                worker.state.lock().unwrap().last_progress = Some(now);
+                                worker.job = Some(job);
+                                round_robin = hedge_id + 1;
+                            }
+                        } else {
+                            hedge_wake_at = Some(backoff_due);
+                        }
+                    }
                 }
             }
         }
@@ -277,13 +370,35 @@ pub(super) async fn download_with_network_policy(
             Some(completion) = completions.recv() => {
                 if let Some(worker) = workers.get_mut(&completion.worker) {
                     if worker.job.is_some_and(|job| job.piece == completion.job.piece && job.generation == completion.job.generation) {
-                        if let Some(credit) = credits.get_mut(&completion.job.piece) {
-                            if credit.owner == Some(completion.worker) {
-                                credit.owner = None;
-                                credit.bytes = Some(completion.bytes);
+                        worker.job = None;
+                        let mut losers = Vec::new();
+                        if let Some(bytes) = completion.bytes {
+                            if let Some(credit) = credits.get_mut(&completion.job.piece) {
+                                if credit.owners.contains(&completion.worker) && credit.bytes.is_none() {
+                                    credit.bytes = Some(bytes);
+                                    losers.extend(
+                                        credit
+                                            .owners
+                                            .drain(..)
+                                            .filter(|&owner_id| owner_id != completion.worker),
+                                    );
+                                }
                             }
                         }
-                        worker.job = None;
+                        for loser_id in losers {
+                            if let Some(loser) = workers.get_mut(&loser_id) {
+                                if let Some(loser_job) = loser.job {
+                                    if loser_job.piece == completion.job.piece {
+                                        // Keep `loser.job` recorded until the worker acknowledges
+                                        // the cancel via `Completion { bytes: None }` so any
+                                        // in-flight write error is not misattributed to `cursor`.
+                                        let _ = loser
+                                            .commands
+                                            .try_send(WorkerCommand::Cancel(loser_job.generation));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -294,7 +409,7 @@ pub(super) async fn download_with_network_policy(
                             if matches!(failure, Err(Failure::Hash)) { banned[worker.address] = true; }
                             if let Some(job) = worker.job {
                                 if let Some(credit) = credits.get_mut(&job.piece) {
-                                    if credit.owner == Some(id) { credit.owner = None; }
+                                    credit.owners.retain(|&owner_id| owner_id != id);
                                 }
                             } else {
                                 credits.get_mut(&cursor).unwrap().attempts[worker.address] += 1;
@@ -304,6 +419,12 @@ pub(super) async fn download_with_network_policy(
                     Err(_) => break Err(VodError::Unrecoverable(cursor)),
                 }
             }
+            _ = async {
+                match hedge_wake_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             _ = notify.notified() => {}
         }
     };
@@ -326,7 +447,7 @@ struct WorkerContext {
 
 async fn run_worker(
     context: WorkerContext,
-    mut commands: mpsc::Receiver<Job>,
+    mut commands: mpsc::Receiver<WorkerCommand>,
 ) -> Result<(), Failure> {
     let WorkerContext {
         peer_policy,
@@ -358,10 +479,30 @@ async fn run_worker(
     loop {
         tokio::select! {
             biased;
-            job = commands.recv() => {
-                let Some(job) = job else { return Ok(()); };
-                let bytes = fetch_piece(&mut session, &info, job.piece, &state, timeouts).await?;
-                results.send(Completion { worker: id, job, bytes }).await.map_err(|_| Failure::Peer)?;
+            cmd = commands.recv() => {
+                let Some(cmd) = cmd else { return Ok(()); };
+                let job = match cmd {
+                    WorkerCommand::Fetch(job) => job,
+                    // A cancel for an already-completed job is a harmless race; stay idle.
+                    WorkerCommand::Cancel(_) => continue,
+                };
+                let bytes = fetch_piece_cancellable(
+                    &mut session,
+                    &info,
+                    job,
+                    &state,
+                    timeouts,
+                    Some(&mut commands),
+                )
+                .await?;
+                results
+                    .send(Completion {
+                        worker: id,
+                        job,
+                        bytes,
+                    })
+                    .await
+                    .map_err(|_| Failure::Peer)?;
                 idle_deadline = Instant::now() + timeouts.unchoke;
             }
             message = tokio::time::timeout_at(idle_deadline, session.read_message()) => {
@@ -384,6 +525,26 @@ async fn write<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Failure::Peer)
 }
 
+async fn write_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut PeerSession<S>,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<(), Failure> {
+    tokio::time::timeout(timeout, session.send_frame(frame))
+        .await
+        .map_err(|_| Failure::Peer)?
+        .map_err(|_| Failure::Peer)
+}
+
+fn push_bt_request_or_cancel(buf: &mut Vec<u8>, msg_id: u8, index: u32, begin: u32, length: u32) {
+    buf.extend_from_slice(&13u32.to_be_bytes());
+    buf.push(msg_id);
+    buf.extend_from_slice(&index.to_be_bytes());
+    buf.extend_from_slice(&begin.to_be_bytes());
+    buf.extend_from_slice(&length.to_be_bytes());
+}
+
+#[cfg(test)]
 async fn fetch_piece<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     info: &VodInfo,
@@ -391,9 +552,32 @@ async fn fetch_piece<S: AsyncRead + AsyncWrite + Unpin>(
     state: &Mutex<Availability>,
     timeouts: VodTimeouts,
 ) -> Result<Bytes, Failure> {
+    fetch_piece_cancellable(
+        session,
+        info,
+        Job {
+            piece,
+            generation: 0,
+        },
+        state,
+        timeouts,
+        None,
+    )
+    .await?
+    .ok_or(Failure::Peer)
+}
+
+async fn fetch_piece_cancellable<S: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut PeerSession<S>,
+    info: &VodInfo,
+    job: Job,
+    state: &Mutex<Availability>,
+    timeouts: VodTimeouts,
+    commands: Option<&mut mpsc::Receiver<WorkerCommand>>,
+) -> Result<Option<Bytes>, Failure> {
     tokio::time::timeout(
         PIECE_DEADLINE,
-        assemble_piece(session, info, piece, state, timeouts),
+        assemble_piece(session, info, job, state, timeouts, commands),
     )
     .await
     .map_err(|_| Failure::Peer)?
@@ -402,10 +586,15 @@ async fn fetch_piece<S: AsyncRead + AsyncWrite + Unpin>(
 async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     info: &VodInfo,
-    piece: u64,
+    job: Job,
     state: &Mutex<Availability>,
     timeouts: VodTimeouts,
-) -> Result<Bytes, Failure> {
+    mut commands: Option<&mut mpsc::Receiver<WorkerCommand>>,
+) -> Result<Option<Bytes>, Failure> {
+    const BT_MSG_REQUEST: u8 = 6;
+    const BT_MSG_CANCEL: u8 = 8;
+
+    let piece = job.piece;
     let len = info.piece_size(piece) as usize;
     let mut buffer = PieceBuffer::new(len);
     // `sent` is the high water of bytes ever requested. `next` is the cursor
@@ -414,10 +603,12 @@ async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
     let mut sent = 0usize;
     let mut next = 0usize;
     let mut outstanding = Vec::<(usize, usize)>::with_capacity(REQUESTS);
+    let mut request_batch = Vec::<u8>::with_capacity(REQUESTS * 17);
     let mut deadline = Instant::now() + timeouts.block_progress;
     loop {
         let unchoked = state.lock().unwrap().unchoked;
         if unchoked {
+            request_batch.clear();
             while outstanding.len() < REQUESTS && next < len {
                 let length = (info.chunk_length as usize).min(len - next);
                 // Only the post-choke refill walks backward. The steady-state
@@ -426,49 +617,101 @@ async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
                     next += length;
                     continue;
                 }
-                write(
+                push_bt_request_or_cancel(
+                    &mut request_batch,
+                    BT_MSG_REQUEST,
+                    piece as u32,
+                    next as u32,
+                    length as u32,
+                );
+                outstanding.push((next, next + length));
+                next += length;
+                sent = sent.max(next);
+            }
+            if !request_batch.is_empty() {
+                write_frame(
                     session,
-                    &PeerMessage::Request {
-                        index: piece as u32,
-                        begin: next as u32,
-                        length: length as u32,
-                    },
+                    &request_batch,
                     timeouts
                         .write
                         .min(deadline.saturating_duration_since(Instant::now())),
                 )
                 .await?;
-                outstanding.push((next, next + length));
-                next += length;
-                sent = sent.max(next);
             }
         }
-        let message = tokio::time::timeout_at(deadline, session.read_message())
-            .await
-            .map_err(|_| Failure::Peer)?
-            .map_err(|_| Failure::Peer)?;
+        let message = tokio::select! {
+            biased;
+            cmd = async {
+                match commands.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match cmd {
+                    Some(WorkerCommand::Cancel(cancel_gen)) if cancel_gen == job.generation => {
+                        if !outstanding.is_empty() {
+                            request_batch.clear();
+                            for &(start, end) in &outstanding {
+                                push_bt_request_or_cancel(
+                                    &mut request_batch,
+                                    BT_MSG_CANCEL,
+                                    piece as u32,
+                                    start as u32,
+                                    (end - start) as u32,
+                                );
+                            }
+                            write_frame(
+                                session,
+                                &request_batch,
+                                timeouts.write.min(CANCEL_WRITE_TIMEOUT),
+                            )
+                            .await?;
+                        }
+                        return Ok(None);
+                    }
+                    Some(WorkerCommand::Cancel(_)) => continue,
+                    // A new Fetch is only dispatched after Cancel; disconnect if ordering ever
+                    // drifts so the coordinator never strands the new job on this worker.
+                    Some(WorkerCommand::Fetch(_)) => return Err(Failure::Peer),
+                    None => return Ok(None),
+                }
+            }
+            message = tokio::time::timeout_at(deadline, session.read_message()) => {
+                message
+                    .map_err(|_| Failure::Peer)?
+                    .map_err(|_| Failure::Peer)?
+            }
+        };
         match &message {
             PeerMessage::Piece {
                 index,
                 begin,
                 block,
             } if u64::from(*index) == piece => {
-                let end = (*begin as usize)
-                    .checked_add(block.len())
-                    .ok_or(Failure::Peer)?;
+                let begin_usize = *begin as usize;
+                let end = begin_usize.checked_add(block.len()).ok_or(Failure::Peer)?;
                 if end > sent {
                     return Err(Failure::Peer);
                 }
                 let progress = buffer.add_block(*begin, block).map_err(|_| Failure::Peer)?;
-                outstanding.retain(|&(start, end)| !buffer.covers(start, end));
+                if let Some(pos) = outstanding
+                    .iter()
+                    .position(|&(start, oend)| start == begin_usize && oend == end)
+                {
+                    outstanding.remove(pos);
+                } else {
+                    outstanding.retain(|&(start, oend)| !buffer.covers(start, oend));
+                }
                 if buffer.is_complete() {
                     if !verify_piece(&info.piece_hashes[piece as usize], &buffer.bytes) {
                         return Err(Failure::Hash);
                     }
-                    return Ok(Bytes::from(buffer.bytes));
+                    return Ok(Some(Bytes::from(buffer.bytes)));
                 }
                 if progress {
-                    deadline = Instant::now() + timeouts.block_progress;
+                    let now = Instant::now();
+                    deadline = now + timeouts.block_progress;
+                    state.lock().unwrap().last_progress = Some(now);
                 }
             }
             // Standard peers discard queued requests on choke. Drop the

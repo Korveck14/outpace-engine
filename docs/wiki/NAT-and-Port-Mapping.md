@@ -5,9 +5,11 @@ internet can't open connections to you. Playback still works, because Outpace co
 peers, but you won't receive inbound peers, and your [broadcasts](Broadcasting) and seeding are
 much less useful.
 
-To accept inbound peers, **external TCP port 8621 must reach Outpace's TCP port 8621.** The
-port Outpace listens on (`OUTPACE_PEER_LISTEN`) is the port it announces, so all three must
-match: the listen port, the announced port and the router's external port.
+To accept inbound peers, **external TCP port 8621 must reach Outpace's TCP port 8621.** With
+a manual port forward, Outpace announces the port it listens on (`OUTPACE_PEER_LISTEN`), so all
+three must match: the listen port, the announced port and the router's external port. With
+automatic mapping, the router can assign a different external port, and Outpace announces that
+one instead.
 
 ## Option 1: a manual port forward (recommended)
 

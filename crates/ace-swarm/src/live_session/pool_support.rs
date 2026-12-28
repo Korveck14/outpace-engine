@@ -313,9 +313,14 @@ pub(super) fn stale_gossip_job_with_policy(
             for _ in 0..32 {
                 match upstream.session.read_message().await {
                     Ok(PeerMessage::Unknown { id: 12, payload }) => {
-                        for addr in ace_wire::peer_exchange::parse_peer_exchange(&payload) {
-                            if referral_allowed(sender, addr) {
-                                learned.learn(addr, CandidateKind::Pex);
+                        for peer in ace_wire::peer_exchange::parse_peer_exchange_detailed(&payload)
+                        {
+                            if referral_allowed(sender, peer.addr) {
+                                learned.learn_with_window(
+                                    peer.addr,
+                                    CandidateKind::Pex,
+                                    peer.window,
+                                );
                             }
                         }
                     }
@@ -436,17 +441,47 @@ fn advance_with_slots(
     let now = continuity.output_clock.now(Instant::now());
     let mut failed = HashSet::new();
     for assignment in assignments {
+        let is_solo = !continuity.solo.is_empty() && continuity.solo.owned(assignment.piece);
+        let command = if is_solo {
+            Some(PeerCommand::RequestPiece {
+                piece: assignment.piece,
+                chunks_per_piece,
+            })
+        } else {
+            match continuity
+                .reasm
+                .missing_chunks(assignment.piece, chunks_per_piece)
+            {
+                Some(missing) if missing.is_empty() => None,
+                Some(missing) => Some(PeerCommand::RequestChunks {
+                    piece: assignment.piece,
+                    chunks: missing,
+                }),
+                None => Some(PeerCommand::RequestPiece {
+                    piece: assignment.piece,
+                    chunks_per_piece,
+                }),
+            }
+        };
+        let Some(command) = command else {
+            continuity
+                .active_peers
+                .cancel_assignment(assignment.peer_id, assignment.piece);
+            // The piece is held already: tell the scheduler, or it would pick it every time.
+            continuity.received_chunks.remove(&assignment.piece);
+            let held = continuity.reasm.ready_piece(assignment.piece).is_some();
+            continuity.complete_scheduled(assignment.piece, held);
+            continuity
+                .active_peers
+                .complete_everywhere(assignment.piece);
+            continuity.requested_at.remove(&assignment.piece);
+            continue;
+        };
+        let resumes = matches!(command, PeerCommand::RequestChunks { .. });
         let admitted = if failed.contains(&assignment.peer_id) {
             None
         } else if let Some(peer) = peers.get(&assignment.peer_id) {
-            if peer
-                .commands
-                .try_send(PeerCommand::RequestPiece {
-                    piece: assignment.piece,
-                    chunks_per_piece,
-                })
-                .is_err()
-            {
+            if peer.commands.try_send(command).is_err() {
                 // Retain this generation for its queued reliable events.
                 peer.worker.abort();
                 failed.insert(assignment.peer_id);
@@ -458,6 +493,14 @@ fn advance_with_slots(
             None
         };
         if let Some(addr) = admitted {
+            if resumes {
+                continuity
+                    .resumed_pieces
+                    .retain(|&piece| piece >= next_needed);
+                continuity.resumed_pieces.insert(assignment.piece);
+            } else {
+                continuity.resumed_pieces.remove(&assignment.piece);
+            }
             continuity
                 .requested_at
                 .entry(assignment.piece)
@@ -658,12 +701,21 @@ fn hedge_cursor_request(
     let timeout = continuity.live_recovery.request_timeout();
     if now.duration_since(started) >= timeout
         || now.duration_since(hedge_base)
-            < continuity
-                .active_peers
-                .hedge_delay(piece, &continuity.scheduler, timeout)
+            < continuity.effective_cursor_hedge_delay(piece, started, hedge_base, timeout)
     {
         return;
     }
+    let command = match continuity.reasm.missing_chunks(piece, chunks_per_piece) {
+        Some(missing) if missing.is_empty() => return,
+        Some(missing) => PeerCommand::RequestChunks {
+            piece,
+            chunks: missing,
+        },
+        None => PeerCommand::RequestPiece {
+            piece,
+            chunks_per_piece,
+        },
+    };
     let Some(id) = continuity.active_peers.hedge_backup_peer(
         piece,
         &continuity.scheduler,
@@ -678,14 +730,7 @@ fn hedge_cursor_request(
     {
         return;
     }
-    if peers[&id]
-        .commands
-        .try_send(PeerCommand::RequestPiece {
-            piece,
-            chunks_per_piece,
-        })
-        .is_ok()
-    {
+    if peers[&id].commands.try_send(command).is_ok() {
         if continuity.hedged_cursor == Some(piece) {
             continuity.cursor_hedges = continuity.cursor_hedges.saturating_add(1);
         } else {
@@ -761,6 +806,11 @@ pub(super) async fn retransmit_stalled_requests(
             continuity.reasm.next_needed()
         );
         continuity.note_request_timeout(&timed_out, now);
+        for (&id, peer) in peers.iter() {
+            peer.stats
+                .stats()
+                .set_unanswered_timeouts(continuity.active_peers.unanswered_timeouts(id));
+        }
         for &piece in &timed_out {
             continuity
                 .active_peers

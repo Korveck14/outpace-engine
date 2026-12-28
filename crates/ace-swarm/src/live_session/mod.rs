@@ -244,6 +244,12 @@ pub(super) enum PeerCommand {
         piece: u64,
         chunks_per_piece: u16,
     },
+    /// Request only the still-missing chunks of a partially received piece (retries and
+    /// cursor hedges), avoiding redundant re-download of chunks already in `PieceReassembler`.
+    RequestChunks {
+        piece: u64,
+        chunks: Vec<u16>,
+    },
     Send(PeerMessage),
     /// Announce a newly stored live piece (Acestream id=4), encoded by the worker on the
     /// stack so the per-peer fan-out allocates nothing.
@@ -533,6 +539,7 @@ async fn follow_live_session_inner(
             }
         }
         drain_discovery(rediscovery, &mut candidates);
+        candidates.shorten_backoffs(Instant::now());
         // With no pool left, a choked peer's cooldown has no alternative to wait for once
         // nothing else is ready to dial: lift it, as refill does inside a pool.
         if candidates.eligible(Instant::now()).is_empty() {
@@ -580,6 +587,7 @@ async fn follow_live_session_inner(
             if newly_ready.is_empty() {
                 candidates.release_choked_holds(Instant::now());
             }
+            candidates.shorten_backoffs(Instant::now());
             let delay = candidates
                 .retry_delay(Instant::now())
                 .max(Duration::from_millis(50));
@@ -777,6 +785,10 @@ pub(super) struct Continuity {
     reconnect_pool: bool,
     admitted_upstreams: u32,
     pub(super) live_recovery: LiveRecoveryConfig,
+    pub(super) chunks_per_piece: u16,
+    /// Pieces requested again for their missing chunks only. The time from that request to
+    /// completion says nothing about how fast a peer delivers a whole piece.
+    resumed_pieces: HashSet<u64>,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
     /// Leaves out what the emitter sends again (#826); `None` passes it on.

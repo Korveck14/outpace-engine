@@ -137,13 +137,10 @@ impl ReachabilityMonitor {
         ReachabilityMonitor::default()
     }
 
-    /// Claim the single troubleshooting hint after ten minutes without reachability evidence.
+    /// Claim the single troubleshooting hint after ten minutes without inbound reachability.
     /// `elapsed` is measured from the start of the daemon's reachability status task.
     pub fn take_troubleshooting_hint(&self, elapsed: std::time::Duration) -> bool {
-        if elapsed < std::time::Duration::from_secs(600)
-            || self.is_reachable()
-            || self.observed_ip().is_some()
-        {
+        if elapsed < std::time::Duration::from_secs(600) || self.is_reachable() {
             return false;
         }
         !self
@@ -260,11 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn troubleshooting_hint_is_suppressed_after_yourip_observation() {
+    fn troubleshooting_hint_fires_even_after_yourip_observation() {
         let m = ReachabilityMonitor::new();
         assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(599)));
         m.observe_yourip(ip(203, 0, 113, 7));
-        assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(600)));
+        assert!(m.take_troubleshooting_hint(std::time::Duration::from_secs(600)));
         assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(1_200)));
     }
 

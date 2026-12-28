@@ -144,10 +144,16 @@ pub(crate) fn spawn(
 ) -> Box<dyn TsSource> {
     let metadata = source.metadata();
     let resolution = source.resolution();
-    let cached = Arc::new(Mutex::new(source.stats()));
-    let stats = source
-        .stats_handle()
-        .unwrap_or_else(|| Arc::new(CachedStats(cached.clone())));
+    let (stats, cached) = match source.stats_handle() {
+        Some(handle) => (handle, None),
+        None => {
+            let cached = Arc::new(Mutex::new(source.stats()));
+            (
+                Arc::new(CachedStats(cached.clone())) as StatsHandle,
+                Some(cached),
+            )
+        }
+    };
     let (output, receiver) = TsControl::new();
     let state = output.state();
     let failed_sources = tracker.failed_sources();

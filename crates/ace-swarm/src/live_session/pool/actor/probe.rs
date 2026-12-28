@@ -108,7 +108,9 @@ impl PoolActor<'_> {
 
     fn next_probe_candidate(&self, now: Instant, since: Instant) -> Option<SocketAddrV4> {
         self.candidates
-            .next_probe(now, since, |addr| self.independent_candidate(addr))
+            .next_probe_for(now, since, self.continuity.reasm.next_needed(), |addr| {
+                self.independent_candidate(addr)
+            })
     }
 
     fn dial_probe(&mut self, addr: SocketAddrV4, now: Instant) {

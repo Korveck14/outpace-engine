@@ -90,6 +90,29 @@ pub(super) async fn peer_worker_with_stats<S>(
                             }
                         }
                     }
+                    Some(PeerCommand::RequestChunks { piece, chunks }) => {
+                        for batch in chunks.chunks(MAX_REQUEST_BATCH_FRAMES) {
+                            if piece < request_floor.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            request_buf.clear();
+                            for &chunk in batch {
+                                request_buf.extend_from_slice(
+                                    &ace_wire::live_codec::chunk_request_frame(piece as u32, chunk),
+                                );
+                            }
+                            if let Err(error) = session
+                                .send_frames_until(&request_buf, 15, || {
+                                    piece < request_floor.load(Ordering::Relaxed)
+                                })
+                                .await
+                            {
+                                let reason = PeerLossReason::write(&error);
+                                let _ = events.send(PeerEvent::Lost { peer_id, addr, reason }).await;
+                                return;
+                            }
+                        }
+                    }
                     Some(PeerCommand::Send(msg)) => {
                         if let Err(error) = session.send(&msg).await {
                             let reason = PeerLossReason::write(&error);

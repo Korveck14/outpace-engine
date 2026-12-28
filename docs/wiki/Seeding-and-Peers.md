@@ -54,7 +54,9 @@ Playback works in every mode.
 
 - `OUTPACE_PEER_LISTEN` (default `0.0.0.0:8621`) is a **TCP** listener on all interfaces.
 - Outpace announces this same port to trackers and the DHT, and peer handshakes advertise it
-  as well, so whatever forwards traffic to it must use the same external port.
+  as well, so a manual port forward must use the same external port. With
+  [automatic mapping](NAT-and-Port-Mapping#option-2-automatic-mapping-with-upnp-or-nat-pmp),
+  Outpace announces the port the router assigned.
 - There is **no UDP listener**. DHT and tracker traffic use outbound UDP from random ports, so
   allow outbound UDP and its replies, but don't forward UDP 8621.
 - Outpace doesn't implement the legacy port 62062 protocol.

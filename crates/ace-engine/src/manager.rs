@@ -818,7 +818,7 @@ impl StreamManager {
         self.vod_cache
             .lock()
             .await
-            .insert(key, (vod.clone(), Instant::now(), hls));
+            .insert(key, (vod.clone(), crate::session::monotonic_now(), hls));
         Ok((vod, hls))
     }
 
@@ -848,7 +848,7 @@ impl StreamManager {
     /// longer than `grace` on the way, so the cache is bounded to VODs read within the last `grace`.
     async fn cached_vod(&self, key: &StreamKey) -> Option<(Arc<dyn VodContent>, HlsConfig)> {
         let mut map = self.vod_cache.lock().await;
-        let now = Instant::now();
+        let now = crate::session::monotonic_now();
         map.retain(|_, (_, at, _)| now.duration_since(*at) < self.grace);
         map.get_mut(key).map(|(v, at, hls)| {
             *at = now;
@@ -1029,9 +1029,11 @@ impl StreamManager {
                 .pending
                 .contains_key(&key);
             let mut packagers = self.packagers.lock().await;
-            let active_hls = packagers
-                .get(&key)
-                .is_some_and(|entry| entry.media.was_accessed_within(Instant::now(), self.grace));
+            let active_hls = packagers.get(&key).is_some_and(|entry| {
+                entry
+                    .media
+                    .was_accessed_within(crate::session::monotonic_now(), self.grace)
+            });
             let mut sessions = self.sessions.lock().await;
             let completed = *session.completion_receiver().borrow();
             if pending
@@ -1319,18 +1321,18 @@ impl StreamManager {
             network.to_owned(),
             self.canonical_id(network, id).into_owned(),
         );
-        self.packagers
-            .lock()
-            .await
-            .get(&key)
-            .is_some_and(|entry| entry.media.was_accessed_within(Instant::now(), self.grace))
+        self.packagers.lock().await.get(&key).is_some_and(|entry| {
+            entry
+                .media
+                .was_accessed_within(crate::session::monotonic_now(), self.grace)
+        })
     }
 
     /// Read the existing packager without starting one or extending native demand.
     pub(crate) async fn hls_window_status(&self, network: &str, id: &str) -> Option<(bool, u64)> {
         let packager = self.get_hls(network, id).await?;
         Some((
-            packager.was_accessed_within(Instant::now(), self.grace),
+            packager.was_accessed_within(crate::session::monotonic_now(), self.grace),
             packager.retained_window_ms(),
         ))
     }
@@ -1840,6 +1842,7 @@ impl StreamManager {
                             && session.support_pin_count() == 0
                             && !active_hls.contains(*key)
                             && !pending_hls.contains(*key)
+                            && (session.source_ended() || session.idle_for(now) >= self.grace)
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -1903,7 +1906,9 @@ impl StreamManager {
                 let Some(manager) = manager.upgrade() else {
                     break;
                 };
-                let retired = manager.retire_idle_at(Instant::now()).await;
+                let retired = manager
+                    .retire_idle_at(crate::session::monotonic_now())
+                    .await;
                 drop(manager);
                 // A cleanup that never confirms must not stop later sweeps. Giving up the wait
                 // abandons nothing: completions are recorded and owned by the coordinator, and

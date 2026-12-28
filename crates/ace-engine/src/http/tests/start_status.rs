@@ -557,7 +557,10 @@ async fn status_reports_output_liveness_and_why_a_session_ended() {
     // A session retired after its last client left, with its source still open.
     state.manager.get_or_start("end", "idle").await.unwrap();
     wait_for_phase(&app, "idle", "playing").await;
-    state.manager.reap_idle_at(Instant::now()).await;
+    state
+        .manager
+        .reap_idle_at(Instant::now() + Duration::from_secs(60))
+        .await;
     let (status, body) = status_of(&app, "idle").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["phase"], "ended", "{body}");
@@ -591,7 +594,10 @@ async fn a_session_retired_after_normalization_failed_reports_failed() {
     let state = app_state(Arc::new(NormalizationFailedProvider));
     let app = router(state.clone());
     state.manager.get_or_start("norm", "child").await.unwrap();
-    state.manager.reap_idle_at(Instant::now()).await;
+    state
+        .manager
+        .reap_idle_at(Instant::now() + Duration::from_secs(60))
+        .await;
     assert!(state.manager.get("norm", "child").await.is_none());
     let response = send_get(&app, "/streams/norm/child/status").await;
     assert_eq!(response.status(), StatusCode::OK);
