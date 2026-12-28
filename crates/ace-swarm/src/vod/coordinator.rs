@@ -17,11 +17,11 @@ use tokio::{
     time::Instant,
 };
 
-/// Target in-flight piece window byte budget (16 MiB). Smaller pieces scale up to
-/// `MAX_WINDOW` for multi-peer pipelining while large pieces clamp down to the `MIN_WINDOW`
-/// two-piece floor (so 16 MiB pieces keep two credits in flight rather than dropping to one).
+/// In-flight piece window byte budget (16 MiB) for windows above [`MIN_WINDOW`]. Pieces of up to
+/// 2 MiB can use all of [`MAX_WINDOW`].
 const MAX_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_WINDOW: u64 = 2;
+/// Every piece size keeps four pieces in flight, so four peers can each fetch one.
+const MIN_WINDOW: u64 = 4;
 const MAX_WINDOW: u64 = 8;
 const REQUESTS: usize = 32;
 const ATTEMPTS: u8 = 3;
@@ -33,7 +33,7 @@ const CURSOR_HEDGE_MAX_DELAY: Duration = Duration::from_secs(4);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn piece_window(piece_length: u64, limit: usize) -> u64 {
-    let max_for_limit = (limit as u64).saturating_mul(2).clamp(4, MAX_WINDOW);
+    let max_for_limit = (limit as u64).saturating_mul(2).clamp(MIN_WINDOW, MAX_WINDOW);
     if piece_length == 0 {
         return MIN_WINDOW;
     }

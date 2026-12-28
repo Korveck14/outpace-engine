@@ -960,13 +960,12 @@ fn piece_window_bounds_memory_for_large_pieces_and_scales_with_concurrency() {
     // 2 workers keep the 4-piece window (matches stalled_frontier_bounds_window).
     assert_eq!(piece_window(32, 2), 4);
     assert_eq!(piece_window(1024 * 1024, 2), 4);
-    // 4 workers double the window to 8 for <= 2 MiB pieces while targeting a 16 MiB window
-    // budget down to the 2-piece floor for >= 8 MiB pieces.
+    // 4 workers double the window to 8 for <= 2 MiB pieces. Larger ones keep a piece per worker.
     assert_eq!(piece_window(256 * 1024, 4), 8);
     assert_eq!(piece_window(2 * 1024 * 1024, 4), 8);
     assert_eq!(piece_window(4 * 1024 * 1024, 4), 4);
-    assert_eq!(piece_window(8 * 1024 * 1024, 4), 2);
-    assert_eq!(piece_window(16 * 1024 * 1024, 4), 2);
+    assert_eq!(piece_window(8 * 1024 * 1024, 4), 4);
+    assert_eq!(piece_window(16 * 1024 * 1024, 4), 4);
 }
 
 #[tokio::test]
