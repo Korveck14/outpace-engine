@@ -533,6 +533,7 @@ async fn follow_live_session_inner(
             }
         }
         drain_discovery(rediscovery, &mut candidates);
+        candidates.shorten_backoffs(Instant::now());
         // With no pool left, a choked peer's cooldown has no alternative to wait for once
         // nothing else is ready to dial: lift it, as refill does inside a pool.
         if candidates.eligible(Instant::now()).is_empty() {
@@ -580,6 +581,7 @@ async fn follow_live_session_inner(
             if newly_ready.is_empty() {
                 candidates.release_choked_holds(Instant::now());
             }
+            candidates.shorten_backoffs(Instant::now());
             let delay = candidates
                 .retry_delay(Instant::now())
                 .max(Duration::from_millis(50));

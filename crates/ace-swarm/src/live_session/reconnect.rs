@@ -69,6 +69,9 @@ struct Candidate {
     pex_window: Option<ace_wire::peer_exchange::PieceWindow>,
 }
 
+/// Longest failure backoff while the session has no pool.
+const POOLLESS_BACKOFF: Duration = Duration::from_secs(8);
+
 fn pex_window_rank(window: Option<ace_wire::peer_exchange::PieceWindow>, next_needed: u64) -> u8 {
     match window {
         Some(w) if w.covers(next_needed) => 0,
@@ -376,6 +379,19 @@ impl SessionCandidates {
             c.choked_hold = c.held_until.is_none_or(|old| old <= until || c.choked_hold);
             c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
             c.retry_after(c.retry_at);
+        }
+    }
+
+    /// With no pool left there is nothing to save dials for, and the failures may be our own
+    /// lost network: retry every endpoint within [`POOLLESS_BACKOFF`] of `now`. Failure counts
+    /// stay, and so do holds and rejections.
+    pub(super) fn shorten_backoffs(&mut self, now: Instant) {
+        let latest = now + POOLLESS_BACKOFF;
+        for c in &mut self.entries {
+            if c.backoff_until.is_some_and(|until| until > latest) {
+                c.backoff_until = Some(latest);
+                c.retry_after(latest);
+            }
         }
     }
 
@@ -1115,6 +1131,35 @@ mod private_policy_tests {
         assert_eq!(
             candidates.next_probe_for(now, now, 100, |_| true),
             Some(behind)
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_pool_retries_known_peers_within_eight_seconds() {
+        let mut candidates = SessionCandidates::default();
+        let (dead, rejected) = (test_addr(1), test_addr(2));
+        candidates.learn(dead, CandidateKind::Pex);
+        candidates.learn(rejected, CandidateKind::Pex);
+        let now = Instant::now();
+        for _ in 0..7 {
+            candidates.failed(dead, now);
+        }
+        candidates.rejected(rejected, now);
+        let (_, kept) = candidates.failure_snapshot(rejected).unwrap();
+
+        candidates.shorten_backoffs(now);
+        assert_eq!(
+            candidates.failure_snapshot(dead),
+            Some((7, now + POOLLESS_BACKOFF)),
+            "the failure count stays"
+        );
+        assert_eq!(candidates.failure_snapshot(rejected).unwrap().1, kept);
+
+        // A later round does not push the deadline back.
+        candidates.shorten_backoffs(now + Duration::from_secs(5));
+        assert_eq!(
+            candidates.failure_snapshot(dead).unwrap().1,
+            now + POOLLESS_BACKOFF
         );
     }
 }
