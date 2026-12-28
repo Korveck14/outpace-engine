@@ -568,7 +568,10 @@ exits.
 ### Idle streams
 
 A stream with no viewers, HLS requests or leases is torn down after a 30-second grace period.
-Idle streams are checked every 30 seconds, so this takes 30 to 60 seconds (0 to 30 before v1.7.0).
+Idle streams are checked every 30 seconds, so this usually takes 30 to 60 seconds (0 to 30 before
+v1.7.0). It can take longer while another stream's cleanup is slow, and a stream whose source has
+ended doesn't wait for the grace period. A compatibility HLS [lease](Playing-Streams#leases) that
+isn't stopped ends 60 seconds after its last request, and the grace period starts then.
 
 One stream whose cleanup hangs doesn't stop other idle streams from being cleaned up. The log
 shows `[manager] idle cleanup still pending` when this happens.

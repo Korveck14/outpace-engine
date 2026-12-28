@@ -71,8 +71,8 @@ A minor release with no new settings and no changed defaults. See the
 - Stream status and the event feed show how much media the server holds at each stage, in
   [`cushion`](Playing-Streams#watching-a-streams-status) (#820), and each
   [peer](Playing-Streams#connected-peers) has `delivery_ms` and `unanswered_timeouts` (#897).
-- An [idle stream](Deployment#idle-streams) ends 30 to 60 seconds after its last viewer leaves,
-  instead of 0 to 30 (#885).
+- An [idle stream](Deployment#idle-streams) usually ends 30 to 60 seconds after its last viewer,
+  HLS client or [lease](Playing-Streams#leases) is gone, instead of 0 to 30 (#885).
 - With [automatic port mapping](NAT-and-Port-Mapping), Outpace announces the external port the
   router assigned, and on Linux it finds gateways that don't end in `.1` (#881, #883).
 - Live retries ask only for the missing part of a piece, and peers that keep failing are dialled
