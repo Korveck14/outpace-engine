@@ -91,12 +91,20 @@ pub(super) async fn peer_worker_with_stats<S>(
                         }
                     }
                     Some(PeerCommand::RequestChunks { piece, chunks }) => {
-                        for chunk in chunks {
+                        for batch in chunks.chunks(MAX_REQUEST_BATCH_FRAMES) {
                             if piece < request_floor.load(Ordering::Relaxed) {
                                 break;
                             }
+                            request_buf.clear();
+                            for &chunk in batch {
+                                request_buf.extend_from_slice(
+                                    &ace_wire::live_codec::chunk_request_frame(piece as u32, chunk),
+                                );
+                            }
                             if let Err(error) = session
-                                .send(&chunk_request(piece as u32, chunk))
+                                .send_frames_until(&request_buf, 15, || {
+                                    piece < request_floor.load(Ordering::Relaxed)
+                                })
                                 .await
                             {
                                 let reason = PeerLossReason::write(&error);
