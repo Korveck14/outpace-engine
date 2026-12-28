@@ -462,9 +462,17 @@ fn advance_with_slots(
             continuity
                 .active_peers
                 .cancel_assignment(assignment.peer_id, assignment.piece);
-            continuity.scheduler.on_drop(assignment.piece);
+            // The piece is held already: tell the scheduler, or it would pick it every time.
+            continuity.received_chunks.remove(&assignment.piece);
+            let held = continuity.reasm.ready_piece(assignment.piece).is_some();
+            continuity.complete_scheduled(assignment.piece, held);
+            continuity
+                .active_peers
+                .complete_everywhere(assignment.piece);
+            continuity.requested_at.remove(&assignment.piece);
             continue;
         };
+        let resumes = matches!(command, PeerCommand::RequestChunks { .. });
         let admitted = if failed.contains(&assignment.peer_id) {
             None
         } else if let Some(peer) = peers.get(&assignment.peer_id) {
@@ -480,6 +488,14 @@ fn advance_with_slots(
             None
         };
         if let Some(addr) = admitted {
+            if resumes {
+                continuity
+                    .resumed_pieces
+                    .retain(|&piece| piece >= next_needed);
+                continuity.resumed_pieces.insert(assignment.piece);
+            } else {
+                continuity.resumed_pieces.remove(&assignment.piece);
+            }
             continuity
                 .requested_at
                 .entry(assignment.piece)

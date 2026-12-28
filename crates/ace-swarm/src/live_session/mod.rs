@@ -784,6 +784,9 @@ pub(super) struct Continuity {
     admitted_upstreams: u32,
     pub(super) live_recovery: LiveRecoveryConfig,
     pub(super) chunks_per_piece: u16,
+    /// Pieces requested again for their missing chunks only. The time from that request to
+    /// completion says nothing about how fast a peer delivers a whole piece.
+    resumed_pieces: HashSet<u64>,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
     /// Leaves out what the emitter sends again (#826); `None` passes it on.

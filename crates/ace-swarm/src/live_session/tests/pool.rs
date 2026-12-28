@@ -3882,18 +3882,22 @@ async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
     c.reasm.add_block(7, 0, &[0xaa; 16_384]).unwrap();
     c.reasm.add_block(7, 2 * 16_384, &[0xbb; 16_384]).unwrap();
 
-    // Base hedge delay is 750 ms (default timeout/2); with 2/4 chunks filled (>= 50%),
-    // pace-aware delay doubles (capped at timeout - 100 ms = 1400 ms).
     let started = c.requested_at[&7];
     let timeout = policy.request_timeout();
     let base = c.active_peers.hedge_delay(7, &c.scheduler, timeout);
-    let effective = c.effective_cursor_hedge_delay(7, started, started, timeout);
-    assert!(
-        effective > base,
-        "half-filled cursor piece should double hedge delay ({effective:?} vs {base:?})"
+    assert_eq!(base, Duration::from_millis(750));
+    // Half complete, but its chunks stopped early: hedged on time.
+    c.note_peer_chunk(1, 7, started + Duration::from_millis(200));
+    assert_eq!(
+        c.effective_cursor_hedge_delay(7, started, started, timeout),
+        base
     );
+    // Still arriving: the hedge waits until half the ordinary delay after the last chunk.
+    c.note_peer_chunk(1, 7, started + Duration::from_millis(600));
+    let effective = c.effective_cursor_hedge_delay(7, started, started, timeout);
+    assert_eq!(effective, Duration::from_millis(975));
     // A follow-up hedge after an initial hedge (with a measured fast backup giving base < timeout/2)
-    // must cap the doubled delay against the remaining request lifetime (`started + timeout - 100 ms`),
+    // must cap the longer delay against the remaining request lifetime (`started + timeout - 100 ms`),
     // so it is postponed without being suppressed.
     let mut measured_info = info();
     measured_info.piece_length = 4 * 16_384;
@@ -3925,6 +3929,7 @@ async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
         .hedge_delay(7, &measured.scheduler, timeout);
     assert_eq!(measured_base, Duration::from_millis(500));
     let followup_base = started + Duration::from_millis(750);
+    measured.note_peer_chunk(1, 7, started + Duration::from_millis(1_200));
     let followup_delay = measured.effective_cursor_hedge_delay(7, started, followup_base, timeout);
     assert_eq!(
         followup_delay,
@@ -3945,5 +3950,34 @@ async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
         ),
         "expected missing-only RequestChunks([1, 3]), got {hedged:?}"
     );
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+/// A piece the reassembler holds but the scheduler does not know about is completed there, not
+/// picked again on every pass and dropped without a request.
+#[tokio::test]
+async fn a_held_piece_the_scheduler_missed_is_completed_instead_of_picked_again() {
+    let mut stream_info = info();
+    stream_info.piece_length = 2 * 16_384;
+    stream_info.chunk_length = 16_384;
+    let (mut c, _) = Continuity::fresh(&stream_info, 7, 8, 1, default_live_recovery());
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let (peer, mut commands) = test_pool_peer(addr);
+    let mut peers = BTreeMap::from([(1, peer)]);
+    c.register_active_peer(1, addr, live_pos(7, 8));
+    c.set_peer_unchoked(1, true);
+    c.reasm.add_block(8, 0, &[0xaa; 16_384]).unwrap();
+    c.reasm.add_block(8, 16_384, &[0xbb; 16_384]).unwrap();
+    assert!(!c.scheduler.is_completed(8));
+
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+
+    assert!(c.scheduler.is_completed(8));
+    assert!(!c.active_peers.has_in_flight(1, 8));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PeerCommand::RequestPiece { piece: 7, .. })
+    ));
+    assert!(commands.try_recv().is_err());
     shutdown_peer_runtimes(&mut peers).await;
 }

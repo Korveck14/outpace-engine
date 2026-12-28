@@ -206,6 +206,7 @@ impl Continuity {
                 admitted_upstreams: 0,
                 live_recovery,
                 chunks_per_piece: info.chunks_per_piece(),
+                resumed_pieces: HashSet::new(),
                 reasm,
                 resync: ace_media::mpegts::TsResync::new(),
                 repeats: None,
@@ -515,13 +516,11 @@ impl Continuity {
         }
     }
 
-    /// Effective delay before hedging the cursor piece: when at least two chunks and at least
-    /// half of a multi-chunk piece have already arrived (`filled >= 2 && filled * 2 >= chunks`),
-    /// double the delay (bounded by the remaining lifetime from `hedge_base` to
-    /// `started + timeout - 100 ms`, never below `base`) so actively streaming pieces do not
-    /// trigger premature duplicate traffic without suppressing follow-up hedges before request
-    /// timeout. Requiring `filled >= 2` keeps 2-chunk pieces on the base hedge delay when only a
-    /// single chunk has landed.
+    /// Delay before hedging the cursor piece. A piece that is at least half complete (and holds
+    /// two chunks or more) waits while its chunks keep coming, so a piece about to complete
+    /// causes no duplicate traffic: until half the ordinary delay after its last chunk, at most
+    /// twice the ordinary delay, and at least 100 ms before the request times out. One that has
+    /// stopped arriving is hedged on time.
     pub(super) fn effective_cursor_hedge_delay(
         &self,
         piece: u64,
@@ -533,14 +532,25 @@ impl Continuity {
             .active_peers
             .hedge_delay(piece, &self.scheduler, timeout);
         let filled = self.reasm.partial_blocks(piece);
-        let chunks = usize::from(self.chunks_per_piece);
-        if filled >= 2 && chunks >= 2 && filled.saturating_mul(2) >= chunks {
-            let remaining_cap = (started + timeout.saturating_sub(Duration::from_millis(100)))
-                .duration_since(hedge_base);
-            base.saturating_mul(2).min(remaining_cap).max(base)
-        } else {
-            base
+        if filled < 2 || filled.saturating_mul(2) < usize::from(self.chunks_per_piece) {
+            return base;
         }
+        let Some(last_chunk) = self
+            .chunk_at
+            .iter()
+            .filter(|(received, ..)| *received == piece)
+            .map(|&(.., at)| at)
+            .max()
+        else {
+            return base;
+        };
+        let remaining_cap = (started + timeout.saturating_sub(Duration::from_millis(100)))
+            .duration_since(hedge_base);
+        (last_chunk + base / 2)
+            .duration_since(hedge_base)
+            .min(base.saturating_mul(2))
+            .min(remaining_cap)
+            .max(base)
     }
 
     /// Wake at the hedge deadline even when no peer is sending. After the deadline

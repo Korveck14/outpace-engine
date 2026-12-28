@@ -1462,7 +1462,8 @@ impl PoolActor<'_> {
                         ace_wire::reassembly::LiveAcceptance::SourceVerified
                             | ace_wire::reassembly::LiveAcceptance::UnsignedAssemblyAccepted
                     ) {
-                        if self.continuity.hedged_cursor != Some(piece)
+                        if !self.continuity.resumed_pieces.remove(&piece)
+                            && self.continuity.hedged_cursor != Some(piece)
                             && self.continuity.single_source(piece, addr)
                         {
                             if let Some(&started) = self.continuity.requested_at.get(&piece) {
