@@ -546,11 +546,16 @@ impl Continuity {
         };
         let remaining_cap = (started + timeout.saturating_sub(Duration::from_millis(100)))
             .duration_since(hedge_base);
+        // Too late for a useful backup: keep the ordinary delay, which ends after the timeout.
+        // A cap near zero would also send one follow-up right after another.
+        if remaining_cap < base / 2 {
+            return base;
+        }
         (last_chunk + base / 2)
             .duration_since(hedge_base)
             .min(base.saturating_mul(2))
-            .min(remaining_cap)
             .max(base)
+            .min(remaining_cap)
     }
 
     /// Wake at the hedge deadline even when no peer is sending. After the deadline

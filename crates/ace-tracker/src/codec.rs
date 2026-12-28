@@ -26,6 +26,11 @@ pub fn build_connect_request(txid: u32) -> [u8; 16] {
 }
 
 pub fn parse_connect_response(buf: &[u8], txid: u32) -> Result<u64> {
+    // A refusal can be shorter than a connect reply.
+    if buf.len() >= 8 && buf[..4] == ACTION_ERROR.to_be_bytes() && buf[4..8] == txid.to_be_bytes() {
+        let msg = String::from_utf8_lossy(&buf[8..]).into_owned();
+        return Err(TrackerError::Tracker(msg));
+    }
     if buf.len() < 16 {
         return Err(TrackerError::Malformed("connect resp < 16"));
     }

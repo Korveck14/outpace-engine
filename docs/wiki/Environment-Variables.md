@@ -91,7 +91,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_MAX_SESSIONS`](Configuration#limits-and-admission) | `engine.max_sessions` | `0` (unlimited) | all | Cap on concurrent sources. |
 | [`OUTPACE_MAX_UNCHOKED`](Configuration#seeding-and-inbound-peers) | `peer.inbound.max_unchoked` | `8` | all | Stable desired unchoke count per stream, plus one rotating optimistic peer. `0` still selects one optimistic peer; this is not an instantaneous wire-visible cap. |
 | [`OUTPACE_METRICS`](Configuration#diagnostics) | `diagnostics.metrics.enabled` | `false` | all | Serve Prometheus metrics at `GET /metrics`. |
-| [`OUTPACE_PEER_LISTEN`](Configuration#network-and-listeners) | `peer.listen` | `0.0.0.0:8621` | all | TCP peer listener. Its port is also the announced port. |
+| [`OUTPACE_PEER_LISTEN`](Configuration#network-and-listeners) | `peer.listen` | `0.0.0.0:8621` | all | TCP peer listener. Its port is also the announced port, unless automatic mapping gets a different one. |
 | [`OUTPACE_PORT_MAP_BACKEND`](Configuration#nat-and-port-mapping) | `peer.port_mapping.backend` | `auto` | all | `auto`, `upnp`, `natpmp` or `none`. |
 | [`OUTPACE_PORT_MAP_EXTERNAL_PORT`](Configuration#nat-and-port-mapping) | `peer.port_mapping.external_port` | the peer port | all | External port to request from the router. |
 | [`OUTPACE_PREBUFFER_BYTES`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.max_bytes` | 128 MiB | all | Cap on the startup buffer. |

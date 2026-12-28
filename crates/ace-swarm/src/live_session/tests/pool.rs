@@ -3936,6 +3936,17 @@ async fn partial_piece_retry_and_cursor_hedge_request_only_missing_chunks() {
         Duration::from_millis(650),
         "follow-up hedge delay from +750ms must cap at started + timeout - 100ms (650ms)"
     );
+    // The cap also wins over the ordinary delay, while enough time is left for a backup.
+    let late_base = started + Duration::from_millis(1_000);
+    assert_eq!(
+        measured.effective_cursor_hedge_delay(7, started, late_base, timeout),
+        Duration::from_millis(400)
+    );
+    let last_base = started + Duration::from_millis(1_300);
+    assert_eq!(
+        measured.effective_cursor_hedge_delay(7, started, last_base, timeout),
+        measured_base
+    );
     // At base delay, hedge must NOT fire yet.
     retransmit_stalled_requests(&mut peers, &mut c, 4, (started + base).0).await;
     assert!(cmd1.try_recv().is_err() && cmd2.try_recv().is_err());

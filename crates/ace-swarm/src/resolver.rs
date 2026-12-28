@@ -293,19 +293,15 @@ impl Drop for QueuedCancellation<'_> {
                 }
             }
             if emptied {
+                // Nobody waits for this lookup any more. A later caller must start its own one
+                // instead of joining it, also while the abandoned call still holds its worker.
+                state.in_flight.remove(key);
                 if let Some(pos) = state
                     .queue
                     .iter()
                     .position(|request| request.id == self.lookup_id)
                 {
                     state.queue.remove(pos);
-                    if state
-                        .in_flight
-                        .get(key)
-                        .is_some_and(|entry| entry.lookup_id == self.lookup_id)
-                    {
-                        state.in_flight.remove(key);
-                    }
                     return;
                 }
             }
@@ -1291,6 +1287,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_does_not_join_an_abandoned_running_lookup() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Resolver::controlled({
+            let gate = gate.clone();
+            let calls = calls.clone();
+            move |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut released = gate.0.lock().unwrap();
+                    while !*released {
+                        released = gate.1.wait(released).unwrap();
+                    }
+                    return Err(io::Error::other("stale answer"));
+                }
+                Ok(vec!["203.0.113.7:2710".parse().unwrap()])
+            }
+        });
+        let first = tokio::spawn({
+            let resolver = resolver.clone();
+            async move { resolver.lookup("retry.invalid:2710").await }
+        });
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        let _ = first.await;
+        let retried = tokio::time::timeout(
+            Duration::from_secs(2),
+            resolver.lookup("retry.invalid:2710"),
+        )
+        .await;
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert_eq!(
+            retried.expect("a retry must not wait for it").unwrap(),
+            vec!["203.0.113.7:2710".parse().unwrap()]
+        );
+        resolver.finish_controlled().await;
+    }
+
+    #[tokio::test]
     async fn concurrent_lookups_for_same_hostname_coalesce_to_one_worker() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let calls = Arc::new(AtomicUsize::new(0));

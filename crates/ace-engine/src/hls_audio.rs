@@ -815,8 +815,15 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                             _ = process::cancelled(&mut cancel) => return Ok(Turn::Stop),
                             sent = tx.send(replay) => sent.map_err(|_|HlsFailure::Pipe)?,
                         }
-                        self.produce(&mut selector, &layout, &mut mpeg, Some(&tx), &mut cancel)
-                            .await
+                        let turn = self
+                            .produce(&mut selector, &layout, &mut mpeg, Some(&tx), &mut cancel)
+                            .await?;
+                        if matches!(turn, Turn::Eof)
+                            && !drain_input(&tx, &self.budget, &mut cancel).await
+                        {
+                            return Ok(Turn::Stop);
+                        }
+                        Ok(turn)
                     })
                     .catch_unwind();
                     tokio::pin!(producer);
@@ -1025,6 +1032,29 @@ impl<M: WorkerTarget> EnabledWorker<M> {
             sent = sender.send(input) => sent.map_err(|_| HlsFailure::Pipe)?,
         }
         Ok(None)
+    }
+}
+
+/// How long the end of a stream waits for the child to take the input still queued for it.
+const EOF_DRAIN: Duration = Duration::from_secs(1);
+
+/// Wait until everything queued in `sender` was written to the child, for at most
+/// [`EOF_DRAIN`]. Returns false when `cancel` fires first.
+async fn drain_input(
+    sender: &mpsc::Sender<BudgetedInput>,
+    budget: &InputBudget,
+    cancel: &mut watch::Receiver<bool>,
+) -> bool {
+    let written = async {
+        // The pump skips an empty input, and takes it only after it wrote the one before.
+        if let Ok(barrier) = budget.try_copy(&[]) {
+            let _ = sender.send(barrier).await;
+        }
+        let _ = sender.reserve_many(sender.max_capacity()).await;
+    };
+    tokio::select! { biased;
+        _ = process::cancelled(cancel) => false,
+        _ = tokio::time::timeout(EOF_DRAIN, written) => true,
     }
 }
 
@@ -1421,6 +1451,45 @@ mod task4_tests {
             1,
             "owner released once consumed"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_waits_for_queued_input_within_bounds() {
+        let budget = InputBudget::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        for _ in 0..16 {
+            tx.send(budget.try_copy(&[0x47; 188]).unwrap())
+                .await
+                .unwrap();
+        }
+        let (stop, mut cancel) = watch::channel(false);
+        // A child that takes nothing holds the end of the stream for a bounded time.
+        let started = Instant::now();
+        assert!(drain_input(&tx, &budget, &mut cancel).await);
+        assert_eq!(started.elapsed(), EOF_DRAIN);
+        // One that keeps reading gets all of it, and the wait lasts until the last write.
+        let reader = tokio::spawn(async move {
+            let mut written = 0;
+            while written < 16 {
+                let input = rx.recv().await.unwrap();
+                if !input.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    written += 1;
+                }
+            }
+            let _ = rx.recv().await;
+            rx
+        });
+        let started = Instant::now();
+        assert!(drain_input(&tx, &budget, &mut cancel).await);
+        assert_eq!(started.elapsed(), Duration::from_millis(160));
+        let _rx = reader.await.unwrap();
+        // Stopping does not wait.
+        tx.send(budget.try_copy(&[0x47; 188]).unwrap())
+            .await
+            .unwrap();
+        stop.send_replace(true);
+        assert!(!drain_input(&tx, &budget, &mut cancel).await);
     }
 
     /// Bounded synthetic benchmark: packets per second out of `PacketSource` for

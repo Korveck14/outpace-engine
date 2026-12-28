@@ -386,6 +386,19 @@ mod tests {
         handle.await.unwrap();
     }
 
+    #[test]
+    fn a_connect_refusal_is_an_answer_even_when_it_is_short() {
+        let mut refusal = 3u32.to_be_bytes().to_vec();
+        refusal.extend_from_slice(&7u32.to_be_bytes());
+        refusal.extend_from_slice(b"no");
+        assert!(matches!(
+            parse_connect_datagram(&refusal, 7),
+            Some(Err(TrackerError::Tracker(msg))) if msg == "no"
+        ));
+        // Another transaction's refusal is a stray datagram.
+        assert!(parse_connect_datagram(&refusal, 8).is_none());
+    }
+
     #[tokio::test]
     async fn retry_recovers_from_dropped_connect_and_announce_packets() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

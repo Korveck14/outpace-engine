@@ -378,7 +378,7 @@ The log keeps saying:
 ```
 
 Work through these (this also applies when `yourip` observations appear in the log without any
-inbound peers; replace `8621` below with your configured listener port `OUTPACE_PEER_PORT` and,
+inbound peers; replace `8621` below with the port in `OUTPACE_PEER_LISTEN` and,
 if your router mapped a different external port, test that advertised external port from outside):
 
 1. Is inbound serving on (`OUTPACE_ENABLE_INBOUND` not `0`)? Did you publish your listener port
