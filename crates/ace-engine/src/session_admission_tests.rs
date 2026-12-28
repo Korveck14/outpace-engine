@@ -702,7 +702,9 @@ async fn paused_live_cleanup(reap: bool) {
         let manager = manager.clone();
         async move {
             if reap {
-                manager.reap_idle_at(Instant::now()).await;
+                manager
+                    .reap_idle_at(Instant::now() + manager.grace + Duration::from_secs(1))
+                    .await;
             } else {
                 manager.stop("synthetic", "live").await;
             }

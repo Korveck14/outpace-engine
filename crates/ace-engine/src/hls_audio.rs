@@ -445,7 +445,7 @@ enum PacketReader {
     Broadcast(broadcast::Receiver<StreamEvent>),
     Direct {
         source: Option<Box<dyn crate::provider::TsSource>>,
-        stats: Arc<std::sync::Mutex<crate::provider::SourceStats>>,
+        stats: Option<Arc<std::sync::Mutex<crate::provider::SourceStats>>>,
     },
 }
 /// Views up to this size are detached into the input budget, so a small view never
@@ -514,6 +514,14 @@ impl PacketSource {
             .retained_bytes
             .store(retained + self.staged, std::sync::atomic::Ordering::Relaxed);
     }
+    /// Whether `next` can return a packet without reading from the source. The unread end of a
+    /// chunk may hold less than a packet, and a read must not start while a batch is waiting:
+    /// it would be cancelled to flush the batch, and a source's `next` may not survive that.
+    fn has_buffered_packet(&self) -> bool {
+        self.chunk
+            .as_ref()
+            .is_some_and(|chunk| self.staged + chunk.len() - self.offset >= 188)
+    }
     async fn next(&mut self, budget: &InputBudget) -> SourceItem {
         loop {
             if let Some(chunk) = &self.chunk {
@@ -542,7 +550,9 @@ impl PacketSource {
                             .as_mut()
                             .expect("owned source available until cleanup");
                         let bytes = source.next().await;
-                        *stats.lock().unwrap() = source.stats();
+                        if let Some(stats) = stats {
+                            *stats.lock().unwrap() = source.stats();
+                        }
                         let gap = source.take_discontinuity();
                         (
                             bytes
@@ -863,50 +873,108 @@ impl<M: WorkerTarget> EnabledWorker<M> {
         if PANIC_NEXT_PRODUCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             panic!("injected Task4 producer panic while a child supervisor is active");
         }
+        // Coalesce validated 188-byte TS packets into ~8 KiB batches (43 * 188 = 8,084 B)
+        // before charging `InputBudget` and sending to the ffmpeg stdin pump, cutting per-packet
+        // channel/write syscalls by ~43x while keeping 16 queued channel slots (~129 KiB) well
+        // below `DETACH_MAX_BYTES` so backpressure still reaches `PacketSource`.
+        const COALESCE_BATCH_BYTES: usize = 43 * 188;
+        let mut batch = if sender.is_some() {
+            Vec::with_capacity(COALESCE_BATCH_BYTES)
+        } else {
+            Vec::new()
+        };
         loop {
             let deadline = if self.media.status() == HlsStatus::Ready {
                 None
             } else {
                 Some(self.deadline)
             };
+            if let Some(sender) = sender {
+                if !batch.is_empty() && !self.source.has_buffered_packet() {
+                    if let Some(turn) = self
+                        .flush_sender_batch(&mut batch, sender, deadline, cancel)
+                        .await?
+                    {
+                        return Ok(turn);
+                    }
+                }
+            }
             let item = {
-                let reading = self.source.next(&self.budget);
-                tokio::pin!(reading);
-                let mut flushed = false;
-                tokio::select! { biased;
-                    _ = process::cancelled(cancel) => return Ok(Turn::Stop),
-                    _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
-                    item = std::future::poll_fn(|cx| {
-                        let result = std::future::Future::poll(reading.as_mut(),cx);
-                        if sender.is_none() && result.is_pending() && !flushed {
-                            self.media.flush_pending(self.recovery.generation);
-                            flushed = true;
+                let has_pending_batch = sender.is_some() && !batch.is_empty();
+                let next = {
+                    let reading = self.source.next(&self.budget);
+                    tokio::pin!(reading);
+                    let mut flushed = false;
+                    tokio::select! { biased;
+                        _ = process::cancelled(cancel) => return Ok(Turn::Stop),
+                        _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+                        item = std::future::poll_fn(|cx| {
+                            let result = std::future::Future::poll(reading.as_mut(), cx);
+                            if result.is_pending() {
+                                if has_pending_batch {
+                                    return std::task::Poll::Ready(None);
+                                }
+                                if sender.is_none() && !flushed {
+                                    self.media.flush_pending(self.recovery.generation);
+                                    flushed = true;
+                                }
+                            }
+                            result.map(Some)
+                        }) => item,
+                    }
+                };
+                match next {
+                    Some(item) => item,
+                    None => {
+                        if let Some(sender) = sender {
+                            if let Some(turn) = self
+                                .flush_sender_batch(&mut batch, sender, deadline, cancel)
+                                .await?
+                            {
+                                return Ok(turn);
+                            }
                         }
-                        result
-                    }) => item,
+                        continue;
+                    }
                 }
             };
             match item {
                 SourceItem::Failed(reason) => return Err(reason),
                 SourceItem::Closed => {
-                    if sender.is_none() {
+                    if let Some(sender) = sender {
+                        if !batch.is_empty() {
+                            if let Some(turn) = self
+                                .flush_sender_batch(&mut batch, sender, deadline, cancel)
+                                .await?
+                            {
+                                return Ok(turn);
+                            }
+                        }
+                    } else {
                         self.media.flush_pending(self.recovery.generation);
                     }
                     return Ok(Turn::Eof);
                 }
-                SourceItem::Recovery(reason) => return Ok(Turn::Recover(reason, None)),
+                SourceItem::Recovery(reason) => {
+                    batch.clear();
+                    return Ok(Turn::Recover(reason, None));
+                }
                 SourceItem::Packet(mut packet) => {
                     if !validate_packet(&packet)? {
                         continue;
                     }
                     if ts_timing(&packet).discontinuity {
+                        batch.clear();
                         return Ok(Turn::Recover(RecoveryReason::Transport, None));
                     }
                     let selected = selector.observe(packet);
                     match selector.layout() {
                         LayoutDecision::Unsupported => return Err(HlsFailure::Unsupported),
                         LayoutDecision::Supported(current) if current == *layout => {}
-                        _ => return Ok(Turn::Recover(RecoveryReason::Layout, Some(packet))),
+                        _ => {
+                            batch.clear();
+                            return Ok(Turn::Recover(RecoveryReason::Layout, Some(packet)));
+                        }
                     }
                     if let Some(probe) = mpeg {
                         probe.observe(&packet)?;
@@ -914,10 +982,14 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                     clear_marker(&mut packet);
                     match sender {
                         Some(sender) => {
-                            let input = self.budget.try_copy(&packet)?;
-                            tokio::select! { biased;
-                                _ = process::cancelled(cancel) => return Ok(Turn::Stop),
-                                sent = sender.send(input) => sent.map_err(|_|HlsFailure::Pipe)?,
+                            batch.extend_from_slice(&packet);
+                            if batch.len() >= COALESCE_BATCH_BYTES {
+                                if let Some(turn) = self
+                                    .flush_sender_batch(&mut batch, sender, deadline, cancel)
+                                    .await?
+                                {
+                                    return Ok(turn);
+                                }
                             }
                         }
                         None => {
@@ -931,6 +1003,28 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                 }
             }
         }
+    }
+
+    async fn flush_sender_batch(
+        &mut self,
+        batch: &mut Vec<u8>,
+        sender: &mpsc::Sender<BudgetedInput>,
+        deadline: Option<Instant>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Turn>, HlsFailure> {
+        let mut budget_cancel = cancel.clone();
+        let input = tokio::select! { biased;
+            _ = process::cancelled(cancel) => return Ok(Some(Turn::Stop)),
+            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+            input = self.budget.acquire_copy(batch, &mut budget_cancel) => input?,
+        };
+        batch.clear();
+        tokio::select! { biased;
+            _ = process::cancelled(cancel) => return Ok(Some(Turn::Stop)),
+            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+            sent = sender.send(input) => sent.map_err(|_| HlsFailure::Pipe)?,
+        }
+        Ok(None)
     }
 }
 
@@ -1304,7 +1398,7 @@ mod task4_tests {
         });
         let mut source = PacketSource::from_reader(PacketReader::Direct {
             source: Some(Box::new(OneChunkSource(Some(owner)))),
-            stats: Arc::new(std::sync::Mutex::new(SourceStats::default())),
+            stats: Some(Arc::new(std::sync::Mutex::new(SourceStats::default()))),
         });
         let budget = InputBudget::new();
         for i in 0..PACKETS {
@@ -1354,7 +1448,7 @@ mod task4_tests {
             let packets = chunks.len() * chunk_bytes / 188;
             let mut source = PacketSource::from_reader(PacketReader::Direct {
                 source: Some(Box::new(Chunks(chunks))),
-                stats: Arc::new(std::sync::Mutex::new(SourceStats::default())),
+                stats: Some(Arc::new(std::sync::Mutex::new(SourceStats::default()))),
             });
             let budget = InputBudget::new();
             let started = std::time::Instant::now();
@@ -1382,7 +1476,7 @@ mod task4_tests {
         let chunk = Bytes::from(vec![0x47; DETACH_MAX_BYTES / 188 * 188]);
         let mut source = PacketSource::from_reader(PacketReader::Direct {
             source: Some(Box::new(OneChunkSource(Some(chunk.clone())))),
-            stats: Arc::new(std::sync::Mutex::new(SourceStats::default())),
+            stats: Some(Arc::new(std::sync::Mutex::new(SourceStats::default()))),
         });
         let budget = InputBudget::new();
         assert!(matches!(source.next(&budget).await, SourceItem::Packet(_)));
