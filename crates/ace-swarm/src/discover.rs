@@ -260,15 +260,16 @@ async fn stream_tracker_peers(
     let mut jobs = tokio::task::JoinSet::new();
     let resolver = Resolver::global();
     let scope = resolver.next_scope();
-    let mut urls = trackers.iter().take(MAX_TRACKERS);
+    let mut seen_urls = BTreeSet::new();
+    let mut urls = trackers
+        .iter()
+        .filter(|url| url.len() <= MAX_TRACKER_URL_LEN && seen_urls.insert(url.as_str()))
+        .take(MAX_TRACKERS);
     loop {
         while jobs.len() < TRACKER_PARALLELISM {
             let Some(url) = urls.next() else {
                 break;
             };
-            if url.len() > MAX_TRACKER_URL_LEN {
-                continue;
-            }
             let url = url.clone();
             let resolver = resolver.clone();
             let infohash = *infohash;
@@ -1131,6 +1132,71 @@ mod tests {
                 "10.0.0.2:2222".parse().unwrap(),
                 "10.0.0.3:3333".parse().unwrap()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tracker_peers_deduplicates_identical_tracker_urls() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio::net::UdpSocket;
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let announces = Arc::new(AtomicUsize::new(0));
+        let announces_srv = announces.clone();
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                if n == 16 {
+                    let txid = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&txid.to_be_bytes());
+                    resp.extend_from_slice(&55u64.to_be_bytes());
+                    let _ = server.send_to(&resp, peer).await;
+                } else if n >= 98 {
+                    announces_srv.fetch_add(1, Ordering::SeqCst);
+                    let txid = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                    let mut ar = Vec::new();
+                    ar.extend_from_slice(&1u32.to_be_bytes());
+                    ar.extend_from_slice(&txid.to_be_bytes());
+                    ar.extend_from_slice(&1800u32.to_be_bytes());
+                    ar.extend_from_slice(&0u32.to_be_bytes());
+                    ar.extend_from_slice(&1u32.to_be_bytes());
+                    ar.extend_from_slice(&[203, 0, 113, 50]);
+                    ar.extend_from_slice(&8621u16.to_be_bytes());
+                    let _ = server.send_to(&ar, peer).await;
+                }
+            }
+        });
+
+        let dup_url = format!("udp://{addr}/announce");
+        let trackers = vec![dup_url.clone(), dup_url.clone(), dup_url];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        stream_tracker_peers(
+            &trackers,
+            &[9u8; 20],
+            &[8u8; 20],
+            6881,
+            AnnounceEvent::Started,
+            0,
+            TrackerPolicy {
+                allow_non_global: true,
+            },
+            tx,
+        )
+        .await;
+        let mut got = Vec::new();
+        while let Some(p) = rx.recv().await {
+            got.push(p);
+        }
+        srv.abort();
+        assert_eq!(got, vec!["203.0.113.50:8621".parse().unwrap()]);
+        assert_eq!(
+            announces.load(Ordering::SeqCst),
+            1,
+            "duplicate tracker URLs must only announce once"
         );
     }
 }
