@@ -514,8 +514,13 @@ impl PacketSource {
             .retained_bytes
             .store(retained + self.staged, std::sync::atomic::Ordering::Relaxed);
     }
-    fn has_buffered_chunk(&self) -> bool {
-        self.chunk.is_some()
+    /// Whether `next` can return a packet without reading from the source. The unread end of a
+    /// chunk may hold less than a packet, and a read must not start while a batch is waiting:
+    /// it would be cancelled to flush the batch, and a source's `next` may not survive that.
+    fn has_buffered_packet(&self) -> bool {
+        self.chunk
+            .as_ref()
+            .is_some_and(|chunk| self.staged + chunk.len() - self.offset >= 188)
     }
     async fn next(&mut self, budget: &InputBudget) -> SourceItem {
         loop {
@@ -885,7 +890,7 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                 Some(self.deadline)
             };
             if let Some(sender) = sender {
-                if !batch.is_empty() && !self.source.has_buffered_chunk() {
+                if !batch.is_empty() && !self.source.has_buffered_packet() {
                     if let Some(turn) = self
                         .flush_sender_batch(&mut batch, sender, deadline, cancel)
                         .await?
