@@ -253,6 +253,17 @@ class CaptureTests(unittest.TestCase):
             other.wait(timeout=5)
 
     def test_stat_polling_records_shared_clock(self):
+        class TwoPollCapture(capture.Capture):
+            polls = 0
+
+            def get_json(self, url, name, maximum=None):
+                result = super().get_json(url, name, maximum)
+                if url.endswith('/status'):
+                    self.polls += 1
+                    if self.polls == 2:
+                        self.stop.set()
+                return result
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -270,12 +281,14 @@ class CaptureTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
-                capture.Capture('0123456789abcdef0123456789abcdef01234567', .3, d,
+                # Stop on two completed polls, with a bounded deadline for busy runners.
+                duration = 5
+                TwoPollCapture('0123456789abcdef0123456789abcdef01234567', duration, d,
                     [('x', 'nativecid', f'http://127.0.0.1:{server.server_port}')],
                     poll_interval=.05).run()
                 stats = [json.loads(line) for line in Path(d, 'x.stats.jsonl').read_text().splitlines()]
                 self.assertGreaterEqual(len(stats), 2)
-                self.assertTrue(all(0 < row['t'] < .3 and row['stat']['status'] == 'playing' for row in stats))
+                self.assertTrue(all(0 < row['t'] < duration and row['stat']['status'] == 'playing' for row in stats))
         finally:
             server.shutdown()
             server.server_close()
