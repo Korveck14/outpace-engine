@@ -42,6 +42,12 @@ $ ffprobe -select_streams v -show_entries frame=key_frame,pict_type … direct.t
 ```
 The per-client gate begins the stream on an I-frame instead of mid-GOP. ✓
 
+Not every encoder sends an H.264 IDR. Some mark each GOP only with an SPS and a PPS in an access
+unit whose delimiter allows only I slices (`primary_pic_type` 0), with no
+`random_access_indicator`. The gate and the HLS packager also start there. From the I picture on,
+the decoded frames are the same as when starting earlier. B pictures that follow it but display
+before it may be missing or damaged, as with any open GOP.
+
 ### Multi-client / acexy parity (plan Task 20, Step 4)
 Two concurrent clients on the same id → **one shared session**:
 ```
