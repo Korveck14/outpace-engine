@@ -1184,7 +1184,7 @@ mod tests {
     #[test]
     fn restarted_clock_forgets_an_earlier_pcr_jump() {
         let mut reservoir = StartupReservoir::new(config(2_000, 4096, 10_000), None);
-        for pcr in [0, 60 * 90_000] {
+        for pcr in [0, 45_000, 60 * 90_000] {
             assert_eq!(reservoir.push(packet(PID, Some(pcr), false, b'a')), None);
         }
         reservoir.discontinuity();
