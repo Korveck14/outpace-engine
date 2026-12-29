@@ -784,8 +784,10 @@ retained snapshots preserve historical counters.
   evicted-gap recovery, once per gap regardless of piece count. Initial prefetch
   and live-head catchup pruning do not count.
 - `skipped_behind_live`: forward cursor jumps made after media was sent, because the
-  cursor was further behind the live edge than the prefetch depth. Once per jump
-  regardless of piece count. Startup positioning, before any output, does not count.
+  cursor was further behind the live edge than the prefetch depth. Once per
+  interruption: jumps with no media sent in between count once, and not at all after
+  an evicted gap that already counted. Startup positioning, before any output, does
+  not count.
 - `signature_rejects`: assembled pieces whose source signature verification
   returns false. A retried piece can fail again. Malformed blocks, trailer split
   failures, invalid keys, stale/future pieces and duplicates do not count.

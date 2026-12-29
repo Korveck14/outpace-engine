@@ -491,6 +491,43 @@ fn skip_behind_live_is_counted_only_once_the_stream_has_played() {
 }
 
 #[test]
+fn skips_with_no_media_in_between_are_one_interruption() {
+    let (mut c, _) = Continuity::fresh(
+        &info(),
+        100,
+        110,
+        PREFETCH_PIECES,
+        LiveRecoveryConfig::default(),
+    );
+    let observer = continuity_test_observer();
+    c.observer = Some(observer.clone());
+    c.emitted = 1;
+    // No piece arrives while the live edge moves on: every step is a jump of the cursor.
+    for head in 150..160 {
+        c.head = head;
+        assert!(c.skip_far_behind_live(c.next_needed_since).is_some());
+    }
+    let behind = RecoveryEvent::SkippedBehindLive;
+    assert_eq!(observer.snapshot().recovery_events, vec![behind]);
+
+    // Media flows again, so the next jump is a new interruption.
+    c.emitted = 2;
+    c.head = 200;
+    assert!(c.skip_far_behind_live(c.next_needed_since).is_some());
+    assert_eq!(observer.snapshot().recovery_events, vec![behind, behind]);
+
+    // An evicted gap that ends behind the new live edge is reported once, as the gap.
+    c.emitted = 3;
+    c.skip_evicted_gap_to(300, c.next_needed_since);
+    c.head = 400;
+    assert!(c.skip_far_behind_live(c.next_needed_since).is_some());
+    assert_eq!(
+        observer.snapshot().recovery_events,
+        vec![behind, behind, RecoveryEvent::SkippedEvictedGap]
+    );
+}
+
+#[test]
 fn skip_far_behind_live_stays_put_within_the_lookahead_window() {
     let (mut c, _) = Continuity::fresh(
         &info(),
