@@ -976,20 +976,22 @@ fn payload_has_irap(pkt: &[u8], codec: Option<VideoCodec>) -> bool {
 
 /// An IDR slice, or a non-IDR entry point: an SPS in an access unit whose delimiter says that
 /// it has only I slices (`primary_pic_type` 0). Some encoders never send an IDR and repeat
-/// that pair at every GOP instead, without the random_access_indicator.
+/// that pair at every GOP instead, without the random_access_indicator. The pair has to be in
+/// the first access unit, because output starts there.
 fn h264_entry_point(elementary: &[u8]) -> bool {
-    let (mut only_i_slices, mut sps) = (false, false);
+    let (mut delimiters, mut only_i_slices, mut sps) = (0, false, false);
     for (at, w) in elementary.windows(4).enumerate() {
         if w[..3] != [0, 0, 1] {
             continue;
         }
         match w[3] & 0x1F {
             5 => return true,
-            7 => sps = true,
-            // A new access unit: the SPS has to be in this one.
+            7 if delimiters == 1 => sps = true,
             9 => {
-                sps = false;
-                only_i_slices = elementary.get(at + 4).is_some_and(|byte| byte >> 5 == 0);
+                delimiters += 1;
+                if delimiters == 1 {
+                    only_i_slices = elementary.get(at + 4).is_some_and(|byte| byte >> 5 == 0);
+                }
             }
             _ => {}
         }
@@ -2558,6 +2560,11 @@ mod tests {
                 &[SPS, SLICE, &[0x09, 0x10], SLICE],
                 "the SPS of a P picture",
             ),
+            (
+                1,
+                &[SLICE, &[0x09, 0x10], SPS, PPS, SLICE],
+                "a P picture first in the packet",
+            ),
         ] {
             let held = h264_unit(primary_pic_type, nals);
             let out = gate.push(&ts(VIDEO_PID, true, false, &held));
@@ -2573,6 +2580,17 @@ mod tests {
         let split = ts(VIDEO_PID, true, false, &h264_unit(0, &[SPS, PPS]));
         let out = gate.push_report(&split);
         assert_eq!(out.resumed, Some(GateResume::AccessPoint));
+
+        // Later pictures in the packet do not undo the entry point, and an IDR among them still is one.
+        for (primary_pic_type, nals) in [
+            (0, &[SPS, PPS, SLICE, &[0x09, 0x30], SLICE][..]),
+            (1, &[SLICE, &[0x09, 0x10], &[0x65, 0x88]]),
+        ] {
+            gate.rearm_for_discontinuity();
+            let unit = h264_unit(primary_pic_type, nals);
+            let out = gate.push_report(&ts(VIDEO_PID, true, false, &unit));
+            assert_eq!(out.resumed, Some(GateResume::AccessPoint));
+        }
     }
 
     #[test]
