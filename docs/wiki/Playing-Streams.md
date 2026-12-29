@@ -539,6 +539,8 @@ getting the segments its playlist lists, even after a long pause. Use the URLs a
 playlist gives them. A segment URL without the parameter still works: it uses the size the VOD was
 opened with, or the current one if the VOD was opened again since.
 
+When `OUTPACE_ACE_PEERS` is set, a VOD uses only those peers and never searches for others.
+
 For a VOD using automatic peer discovery, Outpace reuses discovered peers across range reads.
 If they cannot supply a piece during playback or a seek, Outpace looks for peers once more and
 tries to resume from that piece. Verified pieces stay in the cache.
