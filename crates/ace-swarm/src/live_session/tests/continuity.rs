@@ -467,6 +467,30 @@ fn skip_far_behind_live_resyncs_forward_even_when_peers_cover_the_cursor() {
 }
 
 #[test]
+fn skip_behind_live_is_counted_only_once_the_stream_has_played() {
+    let skip = |emitted: u64| {
+        let (mut c, _) = Continuity::fresh(
+            &info(),
+            100,
+            110,
+            PREFETCH_PIECES,
+            LiveRecoveryConfig::default(),
+        );
+        let observer = continuity_test_observer();
+        c.observer = Some(observer.clone());
+        c.emitted = emitted;
+        // Within the cushion nothing is skipped, and nothing is counted.
+        assert_eq!(c.skip_far_behind_live(c.next_needed_since), None);
+        assert!(observer.snapshot().recovery_events.is_empty());
+        c.head = 150;
+        assert_eq!(c.skip_far_behind_live(c.next_needed_since), Some(142));
+        observer.snapshot().recovery_events
+    };
+    assert_eq!(skip(0), vec![], "startup positioning is not a skip");
+    assert_eq!(skip(1), vec![RecoveryEvent::SkippedBehindLive]);
+}
+
+#[test]
 fn skip_far_behind_live_stays_put_within_the_lookahead_window() {
     let (mut c, _) = Continuity::fresh(
         &info(),

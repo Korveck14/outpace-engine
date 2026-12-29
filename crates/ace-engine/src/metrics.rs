@@ -276,6 +276,7 @@ struct NetworkTotals {
     upstream_reconnects: u64,
     stale_teardowns: u64,
     skipped_evicted_gaps: u64,
+    skipped_behind_live: u64,
     signature_rejects: u64,
 }
 
@@ -367,13 +368,14 @@ fn render(s: &Snapshot) -> String {
             t.upstream_reconnects += r.upstream_reconnects;
             t.stale_teardowns += r.stale_teardowns;
             t.skipped_evicted_gaps += r.skipped_evicted_gaps;
+            t.skipped_behind_live += r.skipped_behind_live;
             t.signature_rejects += r.signature_rejects;
         }
     }
 
     // Byte and recovery totals are summed over live sessions only, so they drop when a session
     // ends: they are gauges, not monotonic counters.
-    let per_network: [NetworkGauge; 13] = [
+    let per_network: [NetworkGauge; 14] = [
         ("outpace_sessions", "Active stream sessions.", |t| {
             t.sessions
         }),
@@ -431,6 +433,11 @@ fn render(s: &Snapshot) -> String {
             "outpace_session_skipped_evicted_gaps",
             "Evicted gaps skipped, summed over active sessions.",
             |t| t.skipped_evicted_gaps,
+        ),
+        (
+            "outpace_session_skipped_behind_live",
+            "Skips forward after falling behind the live edge, summed over active sessions.",
+            |t| t.skipped_behind_live,
         ),
         (
             "outpace_session_signature_rejects",

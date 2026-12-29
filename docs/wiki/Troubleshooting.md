@@ -214,6 +214,10 @@ Check the stream's `/status` while it stalls:
   evicted. During playback, it tracks peer windows as they report evictions. If the needed
   piece falls behind every unchoked peer's window, Outpace waits for the request timeout and
   skips to the oldest piece still available. A skip can show up as a jump or glitch in the picture.
+- `recovery.skipped_behind_live` climbing: pieces arrived more slowly than the stream plays, until
+  Outpace was further behind the live edge than its cushion. It then drops the media in between
+  and goes on closer to the edge, so the picture jumps forward. Look at `bitrate` and at the
+  peers' delivery times. From v1.8.0.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.
 - `recovery.signature_rejects` climbing: peers sent pieces that failed the broadcaster's
   signature. Outpace never plays those bytes. It fetches the failed piece again from a single

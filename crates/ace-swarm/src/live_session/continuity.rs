@@ -819,6 +819,9 @@ impl Continuity {
             return None;
         }
         let target = self.head.saturating_sub(self.prefetch);
+        if self.emitted > 0 {
+            self.recovery_event(RecoveryEvent::SkippedBehindLive);
+        }
         self.note_discontinuity_for_stats();
         self.reasm.skip_to(target);
         self.invalidate_stats();
