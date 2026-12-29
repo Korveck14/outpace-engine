@@ -2,107 +2,403 @@
 
 [Issue #877](https://github.com/outpace-stream/outpace-engine/issues/877)
 asks whether a second provider could feed the existing MPEG-TS pipeline.
-This note covers the public, unencrypted player path in the Darwin 555 and
-Android 651 SDKs. Outpace has no TVBus playback implementation yet.
+This note describes the public, unencrypted TVBus player protocol in enough
+detail to start a client: address decoding, broker registration, peer
+messages and block reconstruction. Outpace has no TVBus playback yet.
 
-**Evidence boundary.** The official Android demos reached the broker and
-returned HTTP 200 with `result_code` equal to `"-104"` (channel offline).
-The desktop demo brokers timed out. No successful registration, handshake
-or block transfer was captured. The layouts below come from player code.
-Only the fragment arithmetic was also tested by executing the sizing
-functions offline. All example values are synthetic.
+Partner accounts, access codes, device authentication and premium content
+are out of scope. All identifiers, addresses and vectors here are synthetic.
 
-## From address to peer candidates
+## Evidence
 
-The player decodes a Base58 envelope into a `sop://` locator containing
-the broker authority and channel number. Preserve envelope flags during
-normalization. In Android 651 bit 0 selects the additional
-`X-Message-Seed-1` header and bit 1 selects HTTPS. The older Darwin parser
-collapses the flag byte to a boolean.
+The main sources are the Darwin 555 (2018) and Android 651 (2020) players
+from the official SDKs. Statements about Android refer to 651 unless noted.
 
-The player posts to `/v1/new_peer` with media type `application/vnd.brk`.
-The logical request includes protocol and player versions, channel, user
-and peer IDs, role, internal and external endpoints and `link_type`.
-The observed Android public request used role `peer` and no access code.
-The mapped-port probe contributes to `link_type`, so a single observed
-value should not become a constant.
+| Level | What it covers |
+| --- | --- |
+| **Live** | The Android 651 broker request and the error reply, seen with the official demo channels |
+| **Executed** | Peer message layouts, both ciphers, availability maps, block receive and fragment sizing. The original functions ran offline with synthetic state |
+| **Static** | Everything else, read from the player code |
 
-Check the application result before consuming any peers. The response
-parser recognizes the following string values.
+**No successful session has been captured.** Both official Android demos
+returned HTTP 200 with `result_code` `"-104"` (channel offline). The desktop
+demo brokers timed out. A successful registration, handshake or block
+transfer has never been observed on the wire.
 
-| `result_code` | Player behavior | Evidence |
-| --- | --- | --- |
-| `"-104"` | Channel offline, no usable session | Android demo response |
-| `"-111"` | Android copies `redirect_url` into the pending start URL | Static |
-| `"0"` | Read `users`, `qc` and `peers[]` | Static |
+For the executed checks, Android 651 x86-64 functions ran in an emulator
+against an independent codec: 166 comparisons, no mismatches. The
+fragment-sizing helpers of both players were swept separately (see
+[Fragment sizes](#fragment-sizes)).
 
-The player packs each accepted peer into 28 bytes. The fields in order
-are peer ID (8), external IPv4 and port (4 + 2), internal IPv4 and port
-(4 + 2), link type (2) and six reserved bytes. Android also reads
-`sn_ip` and `sn_port`. A successful capture is needed to establish
-which fields are mandatory and how the first peer is selected.
+## Conventions
 
-Android parses `stream_info.block_time` as a decimal string in milliseconds.
-A nonzero interval lets it construct a local MPEG-TS header and initialize
-its cursor from the millisecond clock divided by that interval. A trace
-can therefore legitimately lack an initial peer header request.
+Byte ranges are half-open: `4:8` is four bytes starting at offset 4.
+Multi-byte integers are big-endian. Type numbers are hexadecimal.
+"Window" means the ring of recent blocks a player keeps.
 
-## Peer state and framing
+## Address envelope
 
-Offsets below refer to decoded messages, starting at zero. Multi-byte
-integers are big-endian. On TCP the first two bytes count the **entire**
-frame, including the length itself. Read exactly the remaining length
-minus two bytes. Validate the minimum for the selected layout before
-reading any field.
+The text after `tvbus://` is Base58 with the Bitcoin alphabet, without a
+checksum. To decode it:
 
-Ordinary peer messages have version at byte 2 and type at byte 3.
-The separate binary broker session has an eight-byte ID between the
-length and version, placing the type at byte 11. The HTTP registration
-path and this binary session have different state machines.
+1. Base58-decode the text. Call the result `raw`.
+2. If `(len(raw) - 4) % 8 != 0`, remove the first byte. It holds flags.
+3. Remove four seed bytes, one at a time, at positions 2, 3, 6 and 8. Each
+   position applies to the buffer left by the previous removal.
+4. Build an eight-byte DES key. Write each seed byte as two lowercase hex
+   characters, swap them, and place the pairs at key offsets 6, 4, 2 and 0.
+5. Decrypt the rest with DES-ECB. Cut each eight-byte block at its first
+   NUL, then join the blocks.
+6. The result must be `sop://host:port/channel`.
 
-| Peer type | Total bytes | Meaning |
+The players also accept an already decoded `sop://` address.
+
+| Flag | Meaning in Android 651 |
+| --- | --- |
+| bit 0 | Send the peer ID in `X-Message-Seed-1` instead of `X-Message-Seed` |
+| bit 1 | Use HTTPS for the broker |
+
+Darwin 555 treats any nonzero flags byte as a single boolean and always
+builds `http://` broker URLs. Keep the flags when normalizing an address,
+because the `sop://` form does not carry them.
+
+| Vector | Value |
+| --- | --- |
+| Flags 0 | `tvbus://12R813tVL89596Gs7ZZzu69PJGfA1ayFy9S9nbRBXKtr5iJpZGo` |
+| Flags 2 | `tvbus://6JcMWnZ2yVXQjSGviozojLw8VtbJzf1YRaNGtnyWdud4xSmTZd` |
+| Seed, DES key | `11223344`, `3434333332323131` |
+| Both decode to | `sop://broker.example:443/11` |
+
+## Identity and session key
+
+| Value | Construction in Android 651 |
+| --- | --- |
+| `peer_id` | 8 bytes: the external IPv4 address with the top bit of its third byte cleared, then 4 pseudorandom bytes. All 8 are pseudorandom if the address is unknown, with the same bit cleared |
+| `user_id` | First 2 bytes of `MD5(package_name + "pid")`, then 6 zero bytes |
+| `sesskey` | First 8 bytes of `MD5(peer_id + 10 20 30 40 50 60 70 80)` |
+
+Darwin 555 takes `user_id` from the host application instead. The official
+player's `peer_id` exposes most of the user's address. A new client can use
+random bytes, but it is unknown whether brokers check them.
+
+Vector: `peer_id` `0102030405060708` gives `sesskey` `f72cbeae6ad4c94a`.
+
+`sesskey` provides no confidentiality. It is derived from `peer_id`, which
+travels in a request header.
+
+**Body cipher.** Apply DES-ECB with `sesskey` to every complete eight-byte
+block. XOR any remaining bytes with `b7`.
+
+## Broker registration
+
+```
+POST /v1/new_peer HTTP/1.1
+Content-Type: application/vnd.brk
+Accept: */*
+Accept-Encoding: deflate
+X-Message-Seed: 0102030405060708
+```
+
+`X-Message-Seed` is `peer_id` in lowercase hex. Android builds
+`https://host/v1/new_peer`, without the port, when envelope bit 1 is set.
+Otherwise it builds `http://host:port/v1/new_peer`. The players disable
+certificate verification. Outpace should not copy that without a reason.
+
+**Request body, Android 651:** JSON, zero-padded to a multiple of eight, then
+the body cipher. Darwin 555 compresses the JSON with zlib before padding. The
+current demo broker answered the Darwin form with an empty HTTP 400, so use
+the Android form.
+
+**Response body:** apply the body cipher in reverse. If the response has
+`Content-Encoding: deflate`, decompress it with zlib. Strip trailing NULs and
+parse the JSON.
+
+### Request fields
+
+Every value is a JSON string.
+
+| Field | Value in a public Android start |
+| --- | --- |
+| `protocol_version` | `"1"` |
+| `channel_id` | Decimal channel from the address |
+| `user_id`, `peer_id` | 16 hex characters each |
+| `peer_version` | `"651"` |
+| `role` | `"peer"`. Other names are `cache`, `mkcache` and `originator` |
+| `external_ip`, `external_port` | Mapped address |
+| `internal_ip`, `internal_port` | Local address and listening port |
+| `link_type` | See below |
+| `mk_cache`, `cdn_first`, `partner_no` | `""`, `"0"`, `"0"` |
+| `quick_channel` | `"1"` while the channel ID is zero, otherwise `"0"` |
+
+The player also sends application, device and build details: `git_hash`,
+`app_name`, `app_name_1`, `app_name_2`, `app_version`, `app_hash`,
+`device_brand`, `device_model`, `device_id`, `device_os_version` and
+`msg_rand`. Which fields the broker requires is unknown. Public starts
+contained no `access_code`.
+
+### Link type
+
+`link_type` is decimal in JSON and a 16-bit integer on the wire. The players
+test its low bits to choose a transport.
+
+| Bit | Transport |
+| --- | --- |
+| 0 | "UDP", which is a modified ENet |
+| 1 | TCP |
+| 2 | KCP |
+
+A startup probe produces the value. `81` means the UDP port mapping kept the
+same port, and it was the live value. Android forces `82` for TCP only and
+`84` for KCP only.
+
+| Probe result | Android 651 | Darwin 555 |
+| --- | ---: | ---: |
+| UDP, same port | 81 | 81 |
+| UDP, different port | 19 | not established |
+| TCP, same port | 18 | 18 |
+| TCP, different port | 96 | 98 |
+| Both probes failed | 0 | 98 |
+
+### Response fields
+
+| Field | Use |
+| --- | --- |
+| `result_code` | String. `"0"` is success, `"-104"` is channel offline |
+| `users`, `qc` | Stored counters |
+| `peers[]` | `peer_id`, `external_ip`, `external_port`, `internal_ip`, `internal_port`, `link_type` |
+| `peers[].sn_ip`, `peers[].sn_port` | Android: relay for UDP and KCP connections, when present |
+| `stream_info.block_time` | Android: block interval in milliseconds, as a decimal string |
+| `redirect_url` | Android: with `"-111"`, the address to restart from |
+| `cdn_feed`, `cdn_first` | Android: optional CDN source. Not covered here |
+
+The players also recognize `-105`, `-112`, `-210`, `-211`, `-212` and, on
+Android, `-500`. Their meanings are unknown. Check `result_code` before using
+any peer.
+
+Other broker verbs are `peer_status`, `del_peer`, `new_channel` and
+`del_channel`. Players send the first two. No player code path was found that
+sends the last two.
+
+## Peer transport and scrambling
+
+A peer message starts with this header:
+
+```
+0:2  total length, including these two bytes
+2    message version, normally 01
+3    type
+```
+
+On TCP, read two bytes, then `length - 2` more. On datagram transports, the
+length must equal the datagram size.
+
+Ordinary peer connections leave the length in the clear and XOR every later
+byte with a one-byte key. The key is the sum of the two bytes of the
+**receiver's internal port**, modulo 256. The two directions therefore use
+different keys. When sending, use the remote peer's internal port from its
+peer record or connect message. When receiving, use your own. For example,
+port 5100 is `13 ec`, so the key is `ff`.
+
+Two other modes exist. Clock synchronization uses no scrambling. Binary
+broker sessions leave the first 10 bytes in the clear and apply the body
+cipher to the rest.
+
+**Not recovered:** the packet format of the modified ENet transport, the KCP
+parameters and the relay exchange. A first client should use TCP and accept
+only peers whose `link_type` has bit 1 set. A client behind the default
+`81` probe result may be offered only peers that need the other transports.
+
+## Peer messages
+
+| Type | Size | Meaning |
 | --- | ---: | --- |
-| `05` | 54 | Connect with channel, peer identity, endpoints and version |
-| `01` / `02` | 20 / 12 | Accept after checking channel, or deny with reason |
-| `16` | 14 + 28 × N | Peer list with N records |
-| `1c` / `1d` | 54 / 28 + payload | Request or supply stream header |
-| `28` / `29` | 4 / variable | Request or supply availability map |
-| `3c` | 12 + bitmap | Request a block or missing fragments |
-| `3d` / `3e` | 13 / 12 plus respective payloads | First fragment or control / continuation |
+| `01` / `02` | 20 / 12 | Accept / deny |
+| `05` | 54 | Connect |
+| `06` | 24 | Quit |
+| `09` | 12 | Peer ID in bytes 4:12 |
+| `14` / `15` | 62 / 10 | Request peers, long / short form |
+| `16` | 14 + 28 × N | Peer list |
+| `1c` / `1d` | 54 / 28 + payload | Request / supply stream header |
+| `28` / `29` | 4 / variable | Request / supply availability map |
+| `2a` / `2b` | 4 / 44 | Request / supply peer statistics |
+| `2d` | 28 + payload | Replacement stream header, laid out as `1d` |
+| `3c` | 12 + bitmap | Request blocks |
+| `3d` / `3e` | 13 / 12 + media | First / later fragment |
+| `40` | 16 | Request system-channel data. Not needed for playback |
+| `46` | 16 | Clock synchronization: milliseconds in bytes 4:8, then zeros |
 
-Types are hexadecimal. While awaiting acceptance the client also handles
-peer lists, header requests and availability maps. It answers a header
-request with a header followed by a map. Once connected, a client missing
-the header requests it before processing media.
+Players ignore unknown types after the handshake.
 
-For `1d`, read four u32 values at byte 4 (media type, bit rate, block
-size and interval), two u16 values at byte 20 (buffer ratio and size)
-and a u32 live cursor at byte 24. Android's synthesized type 11 header
-starts its 28-byte payload with `00 00 00 bc`, a **four-byte** value of
-188. The cursor describes live position at header creation.
+### Connection setup
 
-For `29` version 2, the channel starts at byte 4, cursor at 8 and
-bitmap at 34. Check the channel before applying the map. Darwin also
-accepts version 1 with cursor at 4 and bitmap at 8. Android 651 expects
-version 2. In a `3c` request, bytes 4–7 identify the block, bytes 8–11
-carry the cursor and the missing-fragment bitmap begins at 12, least
-significant bit first.
+1. The caller sends `05`.
+2. The listener replies `01`, or `02` with a reason. Reason 2 means a
+   different channel. A full listener sends a peer list instead.
+3. After accepting, the listener may send an availability map and up to 10
+   peers.
+4. A client without a stream header sends `1c` and waits for `1d`.
+5. Both sides exchange `29` maps. The client then sends `3c` requests.
 
-## Block reconstruction
+While it waits for `01`, the caller must also handle `1c` and `29`. A `16` at
+this point is a refusal that offers other peers: the player saves the list and
+closes the connection. Versions 505 and older use a slightly different
+handshake, which is not covered here.
 
-Both data types carry a u32 block ID at byte 4.
+### Connect and stream-header request, `05` and `1c`
 
-* A 13-byte `3d` with size zero or all ones is control traffic. It
-  contributes no media. With payload, the u32 at byte 8 gives the
-  block size, or zero for a complete single-packet block. Byte 12
-  is queue size. Media starts at byte 13.
-* In `3e`, bytes 8–10 give a 24-bit offset relative to the **media**
-  and byte 11 gives queue size. Media starts at byte 12. For example,
-  `00 04 a3 07` represents offset 1187 and queue size 7.
+```
+4:8    channel ID
+8:16   peer ID
+16:20  external IPv4         20:22  external port
+22:26  internal IPv4         26:28  internal port
+28:30  link type
+30:36  zero
+36:38  peer version
+38:46  05: user ID           1c: first 8 marker bytes
+46:54  05: see below         1c: last 8 marker bytes
+```
 
-For a fixed total packet budget P and positive media length B, the first
-fragment holds up to P − 13 bytes. Each subsequent fragment holds up to
-P − 12. This one-byte difference matters at exact multiples.
+In `05`, byte 46 is the role: 1 originator, 2 peer, 5 mkcache or 6 cache.
+Byte 47 holds role flags: `80` originator, `40` mkcache and `20` cache. The
+rest is zero. The `1c` marker is the ASCII text `key8482765976534`. It is not
+an encryption key. Whether receivers check it is unknown.
+
+### Accept, deny and quit
+
+```
+01  4:6 peer version   6:8 constant 0009   8 role flags   9:12 channel ID   12:20 peer ID
+02  4:8 reason         8:12 zero
+06  4:8 channel ID     8:16 first ID       16:24 second ID
+```
+
+The caller compares the 24-bit channel in `01` with its own.
+
+### Peer lists
+
+A `16` message has the channel at 4:8, zeros at 8:14, then 28-byte records.
+The broker's JSON peers are packed into the same record:
+
+```
+0:8    peer ID
+8:12   external IPv4         12:14  external port
+14:18  internal IPv4         18:20  internal port
+20:22  link type             22:28  zero
+```
+
+If a peer's external address equals your own, connect to its internal
+address. The scrambling key uses the internal port in either case.
+
+The short request `15` holds the channel at 4:8 and the version at 8:10. The
+long form `14` holds the channel, user ID, peer ID and `sesskey` at 4:32, the
+address fields and link type at 32:46, zeros at 46:52, the version at 52:54
+and eight further bytes that were not identified.
+
+### Peer statistics, `2b`
+
+Bytes 4:12 hold the channel, the version and 651 again. Next are two 16-bit
+values, the peer count and a word that was not identified. The u32 values
+from byte 16 are upload rate, download rate, upload total >> 16, download
+total >> 16, peak upload rate, peak download rate and buffered blocks, capped
+at 100. Players ignore `2b` when they receive it.
+
+## Stream header and block clock
+
+```
+1d  4:8    media type        8:12   bit rate
+    12:16  block size        16:20  block interval, ms
+    20:22  buffer ratio      22:24  window size, in blocks
+    24:28  sender's window start
+    28:    payload
+```
+
+Media type 11 (`0b`) is MPEG-TS. Types 1 and 2 are ASF, 3 and 4 RealMedia, 7
+MP3, 12 MPEG-PS and 13 SHOUTcast. Outpace only needs type 11.
+
+Block IDs follow the clock. After reading a header, the player sets its
+window start to its 32-bit millisecond clock divided by the block interval,
+rounded down. It synchronizes that clock with other peers.
+
+When the broker supplies a nonzero `stream_info.block_time`, Android builds
+the header itself: type 11, 200000 bit/s, block size 100000, that interval,
+ratio 100, window 112 and a 28-byte payload that starts `00 00 00 bc`
+(188). A successful session may therefore contain no `1c` or `1d`. The block
+size here is nominal. Each block carries its real size.
+
+## Availability maps, `29`
+
+Android chooses the layout from the remote peer's version:
+
+| Remote version | Message version | Map starts at | Encoding |
+| --- | ---: | ---: | --- |
+| above 521 | 2 | 34 | 2 bits per block |
+| 505 to 521 | 1 | 8 | 2 bits per block |
+| up to 504 | 1 | 8 | 1 byte per block |
+
+Message version 1 has only the window start, at 4:8. Version 2 has:
+
+```
+4:8    channel ID              8:12   window start
+12:14  zero                    14:16  peer count
+16:20  peak upload, bit/s      20:24  current upload, bit/s
+24:28  seconds since start
+28:32  the receiver's IPv4 as the sender sees it, or zero
+32:34  the receiver's port, in the same way
+```
+
+Entry `i` describes block `window start + i`. In the two-bit form, the first
+block uses the **highest** two bits of a byte. The low bit of each pair means
+available and the high bit means keyframe. In the byte form, `80` means
+available and `40` means keyframe.
+
+Android 651 accepts only version 2. Darwin 555 accepts both. Check the
+channel and window bounds before applying a map.
+
+## Requesting blocks, `3c`
+
+```
+4:8   ID of the first block in the bitmap
+8:12  requester's window start
+12:   bitmap, one bit per block
+```
+
+Bit `i` requests block `first + i`. Here the first block uses the **lowest**
+bit of a byte, the opposite of the availability map. The bitmap covers the
+whole window: 14 bytes for 112 blocks. The bitmap selects whole blocks. No
+way to request a single fragment was found.
+
+The sender answers each requested block with its fragments, or with "not
+available" (see below). It also uses the requester's window start to drop
+older blocks still waiting to be sent.
+
+## Receiving blocks, `3d` and `3e`
+
+```
+3d  4:8  block ID   8:12 block size                       12 queue size   13: media
+3e  4:8  block ID   8:11 offset within the media          11 queue size   12: media
+```
+
+The block size in `3d` selects the case:
+
+| Block size | Meaning |
+| --- | --- |
+| `ffffffff` | The peer cannot supply the block. Ask another peer |
+| `0` | The block exists but is empty. Any payload is discarded |
+| equal to the payload length | The whole block is in this message |
+| larger than the payload length | `3e` fragments follow |
+
+The player marks a block complete as soon as it receives the fragment that
+ends at the block size. It does not check that the earlier fragments
+arrived. An offline run with a missing middle fragment still produced a
+"complete" block. Outpace must track which byte ranges it has received and
+must never emit a block with a gap. It should also cap block and window
+sizes before allocating.
+
+IDs from `fffffff0` upward are reserved for system-channel data.
+
+### Fragment sizes
+
+For a fixed packet budget P and media length B, the first fragment holds up
+to P − 13 bytes and later fragments hold up to P − 12.
 
 | B with P = 1200 | Media ranges, end exclusive |
 | ---: | --- |
@@ -111,42 +407,114 @@ P − 12. This one-byte difference matters at exact multiples.
 | 2375 | [0, 1187), [1187, 2375) |
 | 2376 | [0, 1187), [1187, 2375), [2375, 2376) |
 
-For P > 13 the count is `1 + floor(B / (P - 12))`. Fragment zero
-starts at zero. Fragment i ≥ 1 starts at `i * (P - 12) - 1`.
-The length helper takes a byte offset as its third argument, whereas
-the offset helper takes a fragment index.
+For P > 13 the count is `1 + floor(B / (P - 12))`. Fragment zero starts at
+zero. Fragment i ≥ 1 starts at `i * (P - 12) - 1`.
 
-**Offline check.** Under qemu-i386, call the original
-`speer_block_packet_count`, `speer_block_packet_offset` and
-`speer_block_packet_length` for Darwin 555 and Android 651 x86.
-For each P in {14, 64, 512, 524, 1200, 1500, 65535}, sweep B from
-1 through `4 * (P - 12) + 1` inclusive. Compare against an independent
-loop that consumes the smaller of remaining bytes and current capacity
-until empty. Both builds matched all 277,067 blocks and 692,713
-fragments per build.
+Under qemu-i386, the original `speer_block_packet_count`,
+`speer_block_packet_offset` and `speer_block_packet_length` from Darwin 555
+and Android 651 x86 were compared with an independent loop. For each P in
+{14, 64, 512, 524, 1200, 1500, 65535}, B ran from 1 through
+`4 * (P - 12) + 1`. Both builds matched on all 277,067 blocks and 692,713
+fragments.
 
-The sweep tests arithmetic only. Android 651 x86-64
-`speer_sndqueBlock_send` returns −25 if the transport reports P ≤ 524
-for the first fragment or P ≤ 512 for a continuation. The actual
-transport budget in a live session remains unknown.
+This tests arithmetic only. Android's sender also refuses to send when the
+transport reports P ≤ 524 for the first fragment or P ≤ 512 for a later one.
+The budget used in a real session is unknown.
 
-A receiver should cap block and window sizes before allocation, check
-each range against the declared size and count only newly covered bytes.
-Emit contiguous media without the protocol headers. An incomplete block
-must never become complete through duplicate fragments.
+## Vectors
 
-## What a successful trace would settle
+These use channel 11, peer `0102030405060708`, user `aabb000000000000`,
+external address `192.0.2.10:4000`, internal address `198.51.100.20:5000`,
+link type 81 and window start 1000. They are shown before scrambling.
+Android 651 produced identical bytes for every message except the block
+fragments. Its receiver accepted those in this layout.
 
-1. Record the successful response's field names and types, whether a
-   header was synthesized, and the transport and budget selected.
-2. Correlate the first accepted peer, map, request and complete block.
-   Verify offsets, bitmap ordering and TS sync across block boundaries.
-3. Observe one gap and recovery to distinguish retransmission from a
-   cursor skip. The proposed engine adapter should expose skips through
-   `TsSource::take_discontinuity` and feed contiguous TS through `next`.
+```
+05 connect
+  00360105 0000000b 01020304 05060708 c000020a 0fa0 c6336414 1388 0051
+  000000000000 028b aabb0000 00000000 02 00 000000000000
+01 accept
+  00140101 028b 0009 00 00000b 01020304 05060708
+02 deny, reason 2
+  000c0102 00000002 00000000
+06 quit
+  00180106 0000000b 01020304 05060708 11121314 15161718
+15 short peer request
+  000a0115 0000000b 028b
+16 peer list, one record
+  002a0116 0000000b 000000000000
+  11121314 15161718 c000021e 1004 c6336428 13ec 0051 000000000000
+1c stream-header request
+  0036011c 0000000b 01020304 05060708 c000020a 0fa0 c6336414 1388 0051
+  000000000000 028b 6b657938 34383237 36353937 36353334
+1d stream header
+  0038011d 0000000b 00030d40 000186a0 00000fa0 0064 0070 000003e8
+  000000bc then 24 zero bytes
+2a statistics request
+  0004012a
+3c request for blocks 1000, 1003 and 1009
+  001a013c 000003e8 000003e8 0902 then 12 zero bytes
+3d first 100 bytes of a 188-byte block
+  0071013d 000003e8 000000bc 00 then 100 media bytes
+3e remaining 88 bytes
+  0064013e 000003e8 000064 00 then 88 media bytes
+```
 
-Keep captures and addresses private. The binary broker's `17` handler
-stores a string and returns −46. A restart path reads that string on
-−111, but the transition between those statuses is unproven. Likewise,
-the player contains originator helpers without a demonstrated publishing
-path. Neither is required to test the client fragment model.
+The two-bit map entries for keyframe and available, available, missing,
+available pack into the byte `d1`. For a receiver whose internal port is
+5100, the connect message starts `0036 fefa fffffff4` once scrambled.
+
+## Binary broker sessions
+
+Older players also contain a persistent broker connection, separate from
+HTTP. Its header is 12 bytes: length, an eight-byte ID, version and type.
+Peer requests use types `14` (70 bytes) and `15` (18 bytes), with the fields
+of the peer messages above.
+
+A server message of type `17` carries a string, with its length at 22:24 and
+the text from byte 24. The player stores the string and closes the connection
+with status −46. If the player later stops with −111, it restarts from that
+string as a new address. What turns the first status into the second is
+unproven. No playback path that opens this connection was found, so a first
+client does not need it.
+
+## Differences between player builds
+
+| Build | Notable differences |
+| --- | --- |
+| Darwin and Win32, 2018 | Contain the binary broker session. No `redirect_url` |
+| Darwin 555 | zlib-compressed requests. Accepts both availability message versions |
+| Android 501, 505, 558 | As Darwin: binary broker session, no `redirect_url` |
+| Android 565 | Keeps the broker session and adds `redirect_url` |
+| Android 612, 629 | Nothing starts the broker session. 629 adds `X-Message-Seed-1` |
+| Android 649, 651 | Add the HTTPS flag and the CDN source |
+
+These were compared statically. Builds from 636 to 749 found in third-party
+applications follow the same general design.
+
+## Publishing side
+
+The players contain code to announce a channel, listen as an originator and
+serve blocks, but no working path starts it, and none feeds media into it.
+Publishing cannot be implemented from this material.
+
+## Local playback
+
+The players serve the reassembled stream over HTTP on the local machine.
+Darwin uses `/live.ts`, Android uses `/mpegts_live`, and both offer
+`/<channel>/index.m3u8`. The output is block media with the 13-byte prefix
+removed. Outpace would use its own output path instead.
+
+## What still needs a live session
+
+1. The fields of a successful broker reply, and which request fields are
+   mandatory.
+2. Whether TCP-only clients receive usable peers. If not, the modified ENet
+   transport must be recovered first.
+3. One full exchange of connect, map, request and block, including MPEG-TS
+   alignment across block boundaries.
+4. The packet budget, retry timing and behavior after a missed block.
+
+An engine adapter should feed contiguous MPEG-TS through `TsSource::next` and
+report skipped blocks through `TsSource::take_discontinuity`. Keep captures
+and real addresses private.
