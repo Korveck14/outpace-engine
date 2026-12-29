@@ -78,9 +78,10 @@ struct StartupReservoir {
     queue: VecDeque<Bytes>,
     queued_bytes: usize,
     clock: SelectedPcrClock,
-    /// The clock's last reading, and how much of it was forward jumps rather than media.
+    /// The clock's last reading. The clock starts again at a forward jump, and what it had
+    /// measured until then is carried.
     clock_elapsed: Duration,
-    clock_jumped: Duration,
+    clock_carried: Duration,
     partial: Vec<u8>,
     /// Absolute startup origin: the first real media byte. Gaps discard queued media, not
     /// the elapsed waiting time, so repeated gaps cannot re-arm the deadline.
@@ -100,7 +101,7 @@ impl StartupReservoir {
             queued_bytes: 0,
             clock: SelectedPcrClock::new(),
             clock_elapsed: Duration::ZERO,
-            clock_jumped: Duration::ZERO,
+            clock_carried: Duration::ZERO,
             partial: Vec::with_capacity(TS_PACKET_LEN),
             first_byte_at: None,
             trace: None,
@@ -206,17 +207,22 @@ impl StartupReservoir {
         match self.clock.observe(timing) {
             ClockObservation::Ignored => return false,
             ClockObservation::Advanced(elapsed) => {
-                let step = elapsed.saturating_sub(self.clock_elapsed);
-                if step > MAX_PCR_STEP {
-                    self.clock_jumped += step;
+                // A reading that went back is a jump too: it left the range the clock can measure.
+                let step = elapsed.checked_sub(self.clock_elapsed);
+                if step.is_some_and(|step| step <= MAX_PCR_STEP) {
+                    self.clock_elapsed = elapsed;
+                } else {
+                    self.clock_carried += self.clock_elapsed;
+                    self.clock_elapsed = Duration::ZERO;
+                    self.clock.reset();
+                    let _ = self.clock.observe(timing);
                 }
-                self.clock_elapsed = elapsed;
                 return false;
             }
             ClockObservation::Reset => {}
         }
         self.clock_elapsed = Duration::ZERO;
-        self.clock_jumped = Duration::ZERO;
+        self.clock_carried = Duration::ZERO;
         self.release_clock_duration = None;
         self.release_bytes = 0;
         if !timing.discontinuity {
@@ -258,12 +264,12 @@ impl StartupReservoir {
         self.partial.clear();
         self.clock.reset();
         self.clock_elapsed = Duration::ZERO;
-        self.clock_jumped = Duration::ZERO;
+        self.clock_carried = Duration::ZERO;
     }
 
-    /// Media time between the first and the last PCR, without the clock's forward jumps.
+    /// Media time from the first PCR to the last, without the clock's forward jumps.
     fn clock_duration(&self) -> Duration {
-        self.clock_elapsed.saturating_sub(self.clock_jumped)
+        self.clock_carried + self.clock_elapsed
     }
 
     fn duration(&self) -> Duration {
@@ -1141,8 +1147,17 @@ mod tests {
 
     #[test]
     fn forward_pcr_jump_is_not_buffered_media() {
+        forward_pcr_jump_adds_nothing(60 * 90_000);
+    }
+
+    #[test]
+    fn largest_forward_pcr_jump_leaves_the_clock_counting() {
+        // Half the PCR range is the longest step the clock takes as forward.
+        forward_pcr_jump_adds_nothing(1 << 32);
+    }
+
+    fn forward_pcr_jump_adds_nothing(jump: u64) {
         let mut reservoir = StartupReservoir::new(config(2_000, 4096, 10_000), None);
-        let jump = 60 * 90_000;
         for (pcr, buffered) in [
             (0, 0),
             (45_000, 500),
@@ -1150,6 +1165,7 @@ mod tests {
             (90_000 + jump, 1_000),
             (135_000 + jump, 1_500),
         ] {
+            let pcr = pcr % (1 << 33);
             assert_eq!(reservoir.push(packet(PID, Some(pcr), false, b'a')), None);
             assert_eq!(reservoir.duration(), Duration::from_millis(buffered));
         }
