@@ -29,6 +29,7 @@ pub enum RecoveryEvent {
     UpstreamReconnect,
     StaleTeardown,
     SkippedEvictedGap,
+    SkippedBehindLive,
     SignatureReject,
 }
 
