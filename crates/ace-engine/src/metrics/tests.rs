@@ -19,6 +19,7 @@ fn stats(peers: u32, downloaded: u64, reconnects: u64) -> SourceStats {
         downloaded,
         recovery: Some(LiveRecoveryStats {
             upstream_reconnects: reconnects,
+            skipped_behind_live: 10 * reconnects,
             active_upstreams: 2,
             ..Default::default()
         }),
@@ -84,6 +85,8 @@ fn render_sums_sessions_per_network_and_zero_fills_idle_networks() {
         "outpace_download_bytes_per_second{network=\"ace\"} 2000",
         "outpace_session_downloaded_bytes{network=\"ace\"} 150",
         "outpace_session_upstream_reconnects{network=\"ace\"} 3",
+        "# TYPE outpace_session_skipped_behind_live gauge",
+        "outpace_session_skipped_behind_live{network=\"ace\"} 30",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }

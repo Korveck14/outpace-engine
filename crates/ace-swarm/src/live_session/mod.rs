@@ -855,6 +855,9 @@ pub(super) struct Continuity {
     /// Pieces behind the live edge to leave as a cushion when re-syncing forward to live.
     pub(super) prefetch: u64,
     pub(super) emitted: u64,
+    /// `emitted` at the last reported skip. Skips with no media sent in between are one
+    /// interruption for the viewer.
+    pub(super) skip_reported_at: u64,
     /// Lagging-upstream replacement pacing, kept across pool rebuilds (#601).
     pub(super) refresh_backoff: pool::actor::refresh::RefreshBackoff,
     next_log: u64,
