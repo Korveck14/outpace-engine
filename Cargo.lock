@@ -3,102 +3,22 @@
 version = 4
 
 [[package]]
-name = "ace-engine"
+name = "acestream-peer"
 version = "1.7.0"
 dependencies = [
- "ace-log",
- "ace-media",
- "ace-peer",
- "ace-resolve",
- "ace-swarm",
- "ace-tracker",
- "ace-wire",
- "async-trait",
- "axum",
- "base64ct",
- "bytes",
- "cc",
- "clap",
- "dirs",
- "flate2",
- "form_urlencoded",
- "futures",
- "hex",
- "hyper",
- "hyper-util",
- "libc",
- "libmimalloc-sys",
- "mimalloc",
- "rand",
- "roxmltree",
- "rtmp-rs",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "shlex",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
- "tokio",
- "toml_edit",
- "tower",
- "tower-layer",
- "tower-service",
- "tvbus",
- "windows-service",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "ace-fuzz"
-version = "1.7.0"
-dependencies = [
- "ace-media",
- "ace-wire",
- "tvbus",
-]
-
-[[package]]
-name = "ace-log"
-version = "1.7.0"
-
-[[package]]
-name = "ace-media"
-version = "1.7.0"
-
-[[package]]
-name = "ace-peer"
-version = "1.7.0"
-dependencies = [
- "ace-wire",
+ "acestream-wire",
  "bytes",
  "hex",
  "tokio",
 ]
 
 [[package]]
-name = "ace-resolve"
+name = "acestream-swarm"
 version = "1.7.0"
 dependencies = [
- "base64ct",
- "ed25519-dalek",
- "futures-util",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tokio",
-]
-
-[[package]]
-name = "ace-swarm"
-version = "1.7.0"
-dependencies = [
- "ace-log",
- "ace-media",
- "ace-peer",
- "ace-tracker",
- "ace-wire",
+ "acestream-peer",
+ "acestream-tracker",
+ "acestream-wire",
  "aes",
  "async-trait",
  "base64ct",
@@ -112,6 +32,8 @@ dependencies = [
  "hyper",
  "igd-next",
  "libc",
+ "logging",
+ "media",
  "rand",
  "reqwest",
  "roxmltree",
@@ -125,7 +47,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ace-tracker"
+name = "acestream-tracker"
 version = "1.7.0"
 dependencies = [
  "hex",
@@ -134,7 +56,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ace-wire"
+name = "acestream-wire"
 version = "1.7.0"
 dependencies = [
  "aes",
@@ -820,6 +742,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine"
+version = "1.7.0"
+dependencies = [
+ "acestream-peer",
+ "acestream-swarm",
+ "acestream-tracker",
+ "acestream-wire",
+ "async-trait",
+ "axum",
+ "base64ct",
+ "bytes",
+ "cc",
+ "clap",
+ "dirs",
+ "flate2",
+ "form_urlencoded",
+ "futures",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "libmimalloc-sys",
+ "logging",
+ "media",
+ "mimalloc",
+ "rand",
+ "resolve",
+ "roxmltree",
+ "rtmp-rs",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "shlex",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
+ "tokio",
+ "toml_edit",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "tvbus",
+ "windows-service",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -990,6 +959,15 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "fuzz-invariants"
+version = "1.7.0"
+dependencies = [
+ "acestream-wire",
+ "media",
+ "tvbus",
 ]
 
 [[package]]
@@ -1514,6 +1492,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "logging"
+version = "1.7.0"
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1528,6 +1510,10 @@ dependencies = [
  "cfg-if",
  "digest",
 ]
+
+[[package]]
+name = "media"
+version = "1.7.0"
 
 [[package]]
 name = "memchr"
@@ -2003,6 +1989,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "resolve"
+version = "1.7.0"
+dependencies = [
+ "base64ct",
+ "ed25519-dalek",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2451,8 +2451,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "swarmtest"
 version = "1.7.0"
 dependencies = [
- "ace-tracker",
- "ace-wire",
+ "acestream-tracker",
+ "acestream-wire",
  "anyhow",
  "base64ct",
  "bytes",

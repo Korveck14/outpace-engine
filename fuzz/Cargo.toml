@@ -13,7 +13,7 @@ cargo-fuzz = true
 members = ["."]
 
 [dependencies]
-ace-fuzz = { path = "../crates/ace-fuzz" }
+fuzz-invariants = { path = "../crates/fuzz-invariants" }
 libfuzzer-sys = "0.4"
 
 [[bin]]

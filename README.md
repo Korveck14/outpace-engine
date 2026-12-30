@@ -250,7 +250,7 @@ expert in Rust or peer-to-peer streaming to help.
 To build and check your changes:
 
 ```bash
-cargo build --release --locked -p ace-engine --bin outpace
+cargo build --release --locked -p engine --bin outpace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
