@@ -27,11 +27,14 @@ async fn open(
     super::open(address, transport, options).await
 }
 
-const UPLOAD: Upload = Upload {
-    retention: Duration::from_secs(45),
-    max_bytes: 64 << 20,
-    max_inbound: 2,
-};
+/// Upload, and accept up to `max_inbound` peers.
+fn upload(max_inbound: usize) -> Upload {
+    Upload {
+        retention: Duration::from_secs(45),
+        max_bytes: 64 << 20,
+        max_inbound: tokio::sync::watch::channel(max_inbound).1,
+    }
+}
 
 /// A client at `ip` that uploads.
 async fn join(
@@ -298,7 +301,7 @@ async fn shutdown_and_drop_stop_every_session() {
 
 #[tokio::test(start_paused = true)]
 async fn starts_without_waiting_for_a_timer() {
-    for upload in [None, Some(UPLOAD)] {
+    for upload in [None, Some(upload(2))] {
         let options = Options {
             behind: BEHIND,
             upload,
@@ -326,7 +329,7 @@ async fn the_start_distance_is_bounded_by_the_window() {
 async fn viewers_supply_each_other_over_udp() {
     let lan = Arc::new(Lan::default());
     let source = fake(vec![Script::default(); 2]);
-    let first = join(&lan, [198, 51, 100, 1], &source, false, UPLOAD).await;
+    let first = join(&lan, [198, 51, 100, 1], &source, false, upload(2)).await;
     let first_stats = first.stats();
     let first = watch(first);
     sleep(Duration::from_secs(20)).await;
@@ -334,12 +337,12 @@ async fn viewers_supply_each_other_over_udp() {
     // The second only knows the first, and the third only the second.
     lan.lose_one_in.store(20, Relaxed);
     let broker = only(&lan, [198, 51, 100, 1], 81, 0);
-    let second = join(&lan, [198, 51, 100, 2], &broker, false, UPLOAD).await;
+    let second = join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await;
     let second_stats = second.stats();
     let second = watch(second);
     sleep(Duration::from_secs(20)).await;
     let last_broker = only(&lan, [198, 51, 100, 2], 81, 0);
-    let mut third = join(&lan, [198, 51, 100, 3], &last_broker, false, UPLOAD).await;
+    let mut third = join(&lan, [198, 51, 100, 3], &last_broker, false, upload(2)).await;
     assert_consecutive(&read(&mut third, 200).await);
     let third_stats = third.stats().snapshot();
     assert_eq!(third_stats.skips, 0);
@@ -368,20 +371,16 @@ async fn viewers_supply_each_other_over_udp() {
 async fn uploads_over_inbound_tcp_and_turns_away_the_rest() {
     let lan = Arc::new(Lan::default());
     let source = fake(vec![Script::default(); 2]);
-    let one = Upload {
-        max_inbound: 1,
-        ..UPLOAD
-    };
-    let first = join(&lan, [198, 51, 100, 1], &source, true, one).await;
+    let first = join(&lan, [198, 51, 100, 1], &source, true, upload(1)).await;
     let first_stats = first.stats();
     let first = watch(first);
     sleep(Duration::from_secs(20)).await;
     let broker = only(&lan, [198, 51, 100, 1], 82, 2);
-    let mut second = join(&lan, [198, 51, 100, 2], &broker, false, UPLOAD).await;
+    let mut second = join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await;
     assert_consecutive(&read(&mut second, 100).await);
     assert!(first_stats.snapshot().uploaded > 0);
     // The first is now full. It names its other peers, which are enough to play.
-    let mut third = join(&lan, [198, 51, 100, 3], &broker, false, UPLOAD).await;
+    let mut third = join(&lan, [198, 51, 100, 3], &broker, false, upload(2)).await;
     assert_consecutive(&read(&mut third, 50).await);
     first.abort();
 }
@@ -400,7 +399,70 @@ async fn a_client_that_only_downloads_accepts_nobody() {
     let first = watch(stream.unwrap());
     sleep(Duration::from_secs(5)).await;
     let broker = only(&lan, [198, 51, 100, 1], 83, 0);
-    let mut second = join(&lan, [198, 51, 100, 2], &broker, false, UPLOAD).await;
+    let mut second = join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await;
     assert_eq!(second.next().await.unwrap_err(), StreamError::NoPeers);
+    first.abort();
+}
+
+/// The limit and the proxy may change while a channel plays.
+#[tokio::test(start_paused = true)]
+async fn follows_the_inbound_limit_and_a_proxy_that_takes_over() {
+    let lan = Arc::new(Lan::default());
+    let source = fake(vec![Script::default(); 2]);
+    let (limit, max_inbound) = tokio::sync::watch::channel(0);
+    let policy = Upload {
+        max_inbound,
+        ..upload(0)
+    };
+    let first = join(&lan, [198, 51, 100, 1], &source, true, policy).await;
+    let first_stats = first.stats();
+    let first = watch(first);
+    sleep(Duration::from_secs(20)).await;
+    let peers = || first_stats.snapshot().peers;
+    let broker = only(&lan, [198, 51, 100, 1], 82, 2);
+    let second = watch(join(&lan, [198, 51, 100, 2], &broker, false, upload(0)).await);
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(peers(), 2, "only the scripted ones");
+    limit.send(1).unwrap();
+    sleep(Duration::from_secs(120)).await;
+    assert_eq!(peers(), 3);
+    limit.send(0).unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(peers(), 2);
+    limit.send(1).unwrap();
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(peers(), 3);
+
+    let status = || source.reports.lock().unwrap().last().unwrap().1.clone();
+    let direct = status();
+    assert_eq!(direct["external_ip"], "0.0.0.0", "nobody told it over UDP");
+    lan.proxied.store(true, Relaxed);
+    sleep(Duration::from_secs(61)).await;
+    let proxied = status();
+    assert_ne!(proxied["peer_id"], direct["peer_id"]);
+    assert_eq!(proxied["link_type"], "82");
+    assert_eq!(peers(), 2);
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proxy_that_takes_over_hides_the_learned_address() {
+    let lan = Arc::new(Lan::default());
+    let source = fake(vec![Script::default()]);
+    let first = join(&lan, [198, 51, 100, 1], &source, false, upload(2)).await;
+    let first = watch(first);
+    sleep(Duration::from_secs(5)).await;
+    let broker = only(&lan, [198, 51, 100, 1], 81, 1);
+    let second = watch(join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await);
+    sleep(Duration::from_secs(70)).await;
+    let status = || broker.reports.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(status()["external_ip"], "198.51.100.2");
+    let before = status()["peer_id"].clone();
+    lan.proxied.store(true, Relaxed);
+    sleep(Duration::from_secs(61)).await;
+    assert!(!status().to_string().contains("198.51.100.2"));
+    assert_ne!(status()["peer_id"], before);
+    second.abort();
     first.abort();
 }

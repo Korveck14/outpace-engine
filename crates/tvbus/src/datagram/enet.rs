@@ -92,6 +92,8 @@ struct Channel {
     sent: u32,
     received: u32,
     reordered: BTreeMap<u32, Vec<u8>>,
+    /// Bytes in `reordered`.
+    held: usize,
     /// A message split over fragments, and its full length.
     assembling: Vec<u8>,
 }
@@ -283,6 +285,8 @@ impl Peer {
     /// Take one sequenced command, which carries `body`. False if it must not be acknowledged.
     fn sequence(&mut self, command: &[u8]) -> bool {
         let sequence = u32_at(command, 4);
+        let held = |channel: &Channel| channel.held + channel.assembling.len();
+        let held = self.channels.iter().map(held).sum();
         let Some(channel) = self.channels.get_mut(usize::from(command[1])) else {
             return false;
         };
@@ -294,13 +298,15 @@ impl Peer {
             return false;
         }
         if ahead > 1 {
-            let room = channel.reordered.len() < MAX_REORDERED;
-            if room && ahead as usize <= MAX_REORDERED {
-                let waiting = channel.reordered.entry(sequence);
-                waiting.or_insert_with(|| command.to_vec());
+            if channel.reordered.contains_key(&sequence) {
                 return true;
             }
-            return false;
+            if ahead as usize > MAX_REORDERED || !self.pipe.may_hold(held, command.len()) {
+                return false;
+            }
+            channel.held += command.len();
+            channel.reordered.insert(sequence, command.to_vec());
+            return true;
         }
         channel.received = sequence;
         let mut valid = take_data(&mut self.pipe, &mut channel.assembling, command);
@@ -309,6 +315,7 @@ impl Peer {
             .remove(&(channel.received.wrapping_add(1)))
         {
             channel.received = channel.received.wrapping_add(1);
+            channel.held -= next.len();
             valid &= take_data(&mut self.pipe, &mut channel.assembling, &next);
         }
         if !valid {
@@ -772,6 +779,10 @@ impl Protocol for Enet {
     fn accept(&mut self) -> Option<(usize, SocketAddrV4)> {
         let slot = self.accepted.pop_front()?;
         Some((slot, self.peer(slot).address))
+    }
+
+    fn set_max_inbound(&mut self, most: usize) {
+        self.max_inbound = most;
     }
 
     fn external(&self) -> Option<External> {

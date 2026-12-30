@@ -43,8 +43,15 @@ const MAX_INBOUND: usize = 64;
 /// The engine's rules: its proxy, bundled TLS roots, no redirects, and public addresses only.
 /// Without UDP through proxies, an active proxy leaves only TCP.
 struct EngineTransport {
-    /// The local address that peers may use.
-    bind: Ipv4Addr,
+    settings: Arc<InboundSettings>,
+}
+
+impl EngineTransport {
+    /// The address for a socket that peers use directly.
+    fn direct_address(&self) -> io::Result<Ipv4Addr> {
+        let address = self.settings.bind_address().filter(|_| self.is_direct());
+        address.ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
 }
 
 struct PeerSocket {
@@ -107,6 +114,10 @@ impl Listener for PeerListener {
 
 #[async_trait]
 impl Transport for EngineTransport {
+    fn is_direct(&self) -> bool {
+        acestream_swarm::proxy::active().is_none()
+    }
+
     async fn post(&self, request: HttpRequest) -> io::Result<HttpReply> {
         let policy = FetchPolicy {
             allow_non_global: false,
@@ -132,20 +143,91 @@ impl Transport for EngineTransport {
     }
 
     async fn bind_udp(&self) -> io::Result<Arc<dyn DatagramSocket>> {
-        if acestream_swarm::proxy::active().is_some() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let socket = UdpSocket::bind((self.bind, 0)).await?;
+        let socket = UdpSocket::bind((self.direct_address()?, 0)).await?;
         let port = socket.local_addr()?.port();
         Ok(Arc::new(PeerSocket { socket, port }))
     }
 
     async fn listen(&self, port: u16) -> io::Result<Box<dyn Listener>> {
-        if acestream_swarm::proxy::active().is_some() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let listener = TcpListener::bind((self.bind, port)).await?;
+        let listener = TcpListener::bind((self.direct_address()?, port)).await?;
         Ok(Box::new(PeerListener(listener)))
+    }
+}
+
+/// The settings for connections from peers. The property store and the peer listener's reload
+/// change them while the engine runs.
+pub struct InboundSettings {
+    state: Mutex<InboundState>,
+    /// Most connections per channel, with every setting taken into account.
+    limit: watch::Sender<usize>,
+}
+
+struct InboundState {
+    enabled: bool,
+    listen: IpAddr,
+    total: usize,
+    per_stream: usize,
+}
+
+impl InboundSettings {
+    pub fn from_config(config: &Config) -> Arc<Self> {
+        let state = InboundState {
+            enabled: config.enable_inbound,
+            listen: config.peer_listen.ip(),
+            total: config.max_inbound_peers,
+            per_stream: config.max_inbound_per_stream,
+        };
+        Arc::new(Self {
+            limit: watch::channel(state.limit()).0,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut InboundState)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state);
+        self.limit.send_replace(state.limit());
+    }
+
+    /// Use `config`'s connection limits.
+    pub fn set_limits(&self, config: &Config) {
+        self.change(|state| {
+            state.total = config.max_inbound_peers;
+            state.per_stream = config.max_inbound_per_stream;
+        });
+    }
+
+    /// Use `config`'s listener settings. Channels that are already open keep their address.
+    pub fn set_listener(&self, config: &Config) {
+        self.change(|state| {
+            state.enabled = config.enable_inbound;
+            state.listen = config.peer_listen.ip();
+        });
+    }
+
+    /// The local address for peer sockets, or `None` for one that only IPv6 could use.
+    fn bind_address(&self) -> Option<Ipv4Addr> {
+        match self.state.lock().unwrap().listen {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => None,
+        }
+    }
+}
+
+impl InboundState {
+    fn limit(&self) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        // As for Ace Stream: a total of zero acts as one, and a per-stream limit of zero
+        // leaves only the total.
+        let total = self.total.max(1);
+        let most = match self.per_stream {
+            0 => total,
+            most => most.min(total),
+        };
+        most.min(MAX_INBOUND)
     }
 }
 
@@ -153,20 +235,15 @@ impl Transport for EngineTransport {
 #[derive(Clone)]
 pub struct Seeding {
     enabled: bool,
-    max_inbound: usize,
+    inbound: Arc<InboundSettings>,
     store: Arc<StorePolicy>,
 }
 
 impl Seeding {
-    pub fn new(config: &Config, store: Arc<StorePolicy>) -> Self {
-        // As for Ace Stream, a per-stream limit of zero leaves only the total.
-        let most = match config.max_inbound_per_stream {
-            0 => config.max_inbound_peers,
-            most => most.min(config.max_inbound_peers),
-        };
+    pub fn new(config: &Config, store: Arc<StorePolicy>, inbound: Arc<InboundSettings>) -> Self {
         Self {
             enabled: config.enable_seeding,
-            max_inbound: if config.enable_inbound { most } else { 0 },
+            inbound,
             store,
         }
     }
@@ -175,7 +252,7 @@ impl Seeding {
         self.enabled.then(|| Upload {
             retention: self.store.seed_retention().unwrap_or(Duration::MAX),
             max_bytes: usize::try_from(self.store.seed_bytes()).unwrap_or(usize::MAX),
-            max_inbound: self.max_inbound.min(MAX_INBOUND),
+            max_inbound: self.inbound.limit.subscribe(),
         })
     }
 }
@@ -190,14 +267,14 @@ impl TvbusProvider {
     pub fn new(
         config: &Config,
         store: Arc<StorePolicy>,
+        inbound: Arc<InboundSettings>,
         session_policy: watch::Receiver<Arc<SessionPolicy>>,
     ) -> Self {
-        let bind = match config.peer_listen.ip() {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-        };
-        let transport = Arc::new(EngineTransport { bind });
-        Self::with_transport(transport, session_policy, Seeding::new(config, store))
+        let transport = Arc::new(EngineTransport {
+            settings: inbound.clone(),
+        });
+        let seeding = Seeding::new(config, store, inbound);
+        Self::with_transport(transport, session_policy, seeding)
     }
 
     pub(crate) fn with_transport(

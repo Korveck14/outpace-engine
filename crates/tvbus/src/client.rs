@@ -7,9 +7,9 @@ mod tests;
 use crate::address::Address;
 use crate::broker::{self, Reply, Verb};
 use crate::datagram::{enet::Enet, Host, Inbound};
-use crate::shared::{Shared, Upload};
+use crate::shared::{Counters, Shared, Upload};
 use crate::wire::{self, Identity, PeerRecord};
-use crate::{Listener, Transport};
+use crate::Transport;
 use bytes::Bytes;
 use std::fmt;
 use std::io;
@@ -112,11 +112,11 @@ pub struct Stats {
 
 /// Reads statistics without borrowing the stream.
 #[derive(Clone)]
-pub struct StatsHandle(Arc<Shared>);
+pub struct StatsHandle(Arc<Counters>);
 
 impl StatsHandle {
     pub fn snapshot(&self) -> Stats {
-        let counters = &self.0.counters;
+        let counters = &self.0;
         Stats {
             peers: counters.peers.load(Relaxed),
             downloaded: counters.downloaded.load(Relaxed),
@@ -177,7 +177,7 @@ struct Registration {
 }
 
 /// How to play a channel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Playback starts about this far behind the newest block, so that much media can arrive
     /// at once. It starts closer when the channel's window is too short to stay that far back
@@ -191,7 +191,8 @@ pub struct Options {
 struct Sockets {
     /// Connects over the modified ENet.
     enet: Option<Host>,
-    listener: Option<Box<dyn Listener>>,
+    /// The port to listen on for TCP, which is that of ENet.
+    port: u16,
     /// Connections that peers opened over ENet.
     inbound: mpsc::Receiver<Inbound>,
 }
@@ -203,12 +204,11 @@ pub async fn open(
     transport: Arc<dyn Transport>,
     options: Options,
 ) -> Result<MediaStream, OpenError> {
-    let mut me = identity();
-    let max_inbound = options.upload.map_or(0, |upload| upload.max_inbound);
-    let (accepted, inbound) = mpsc::channel(max_inbound.clamp(1, 16));
+    let mut me = Identity::random();
+    let (accepted, inbound) = mpsc::channel(16);
     let mut sockets = Sockets {
         enet: None,
-        listener: None,
+        port: 0,
         inbound,
     };
     if let Ok(socket) = transport.bind_udp().await {
@@ -216,15 +216,14 @@ pub async fn open(
         // Our address is unknown until a peer tells us, and nobody can reach us before.
         me.external = SocketAddrV4::new([0, 0, 0, 0].into(), 0);
         me.link_type = wire::LINK_SYMMETRIC_NAT;
-        if max_inbound > 0 {
-            sockets.listener = transport.listen(me.port).await.ok();
-        }
-        let protocol = Box::new(Enet::new(max_inbound));
+        sockets.port = me.port;
+        // The scheduler raises the limit.
+        let protocol = Box::new(Enet::new(0));
         sockets.enet = Some(Host::new(protocol, socket, Some(accepted)));
     }
-    let shared = Arc::new(Shared::new(me, options.upload));
-    let registration = register(address.clone(), &*transport, &me).await?;
-    let stats = StatsHandle(shared.clone());
+    let shared = Arc::new(Shared::new(me, options.upload, transport.clone()));
+    let registration = register(address.clone(), &*transport, &shared.me()).await?;
+    let stats = StatsHandle(shared.counters.clone());
     let (output, blocks) = mpsc::channel(OUTPUT_BLOCKS);
     let scheduler = schedule::Scheduler::new(
         registration,
@@ -272,24 +271,4 @@ async fn register(
         }
     }
     Err(OpenError::Redirect)
-}
-
-/// A random identity. Official players put most of the public address in the peer id and
-/// report the local one; this client sends neither. The broker still sees the connection's
-/// source address, and peers over UDP get the public one, as they need it to reach us.
-fn identity() -> Identity {
-    let mut peer_id: [u8; 8] = rand::random();
-    peer_id[2] &= 0x7f;
-    let [a, b]: [u8; 2] = rand::random();
-    let ip = [10, 0, 0, 2].into();
-    // Without a socket the port only selects the key that peers scramble with.
-    let port = rand::random_range(10_000..60_000);
-    Identity {
-        peer_id,
-        user_id: [a, b, 0, 0, 0, 0, 0, 0],
-        ip,
-        port,
-        external: SocketAddrV4::new(ip, port),
-        link_type: wire::LINK_TCP_ONLY,
-    }
 }

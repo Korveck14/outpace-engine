@@ -226,7 +226,7 @@ async fn plays_a_live_channel() {
         upload: (!quiet).then_some(Upload {
             retention: Duration::from_secs(45),
             max_bytes: 128 << 20,
-            max_inbound: 16,
+            max_inbound: tokio::sync::watch::channel(16).1,
         }),
     };
 

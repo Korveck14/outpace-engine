@@ -82,6 +82,12 @@ impl Pipe {
         self.unread.len() < MAX_UNREAD
     }
 
+    /// Whether to hold `len` more bytes that arrived out of order, besides `held`. The missing
+    /// data needs only [`Self::has_room`], so it can always get through.
+    pub fn may_hold(&self, held: usize, len: usize) -> bool {
+        !self.released && self.unread.len() + held + len <= MAX_UNREAD
+    }
+
     /// Append one received message. False if its length field disagrees with its size.
     pub fn deliver(&mut self, message: &[u8]) -> bool {
         if wire::message_len(message) != Ok(Some(message.len())) {
@@ -120,6 +126,8 @@ pub(crate) trait Protocol: Send + 'static {
     fn accept(&mut self) -> Option<(usize, SocketAddrV4)>;
     /// Whether no connection is left.
     fn is_idle(&self) -> bool;
+    /// Change how many inbound connections to hold. Existing ones stay.
+    fn set_max_inbound(&mut self, _most: usize) {}
     /// Our address as connected peers see it.
     fn external(&self) -> Option<External> {
         None
@@ -212,6 +220,10 @@ impl Host {
         })
         .await?;
         Ok(connection)
+    }
+
+    pub fn set_max_inbound(&self, most: usize) {
+        self.shared.lock().set_max_inbound(most);
     }
 
     pub fn external(&self) -> Option<External> {

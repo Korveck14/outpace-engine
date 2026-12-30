@@ -2,7 +2,7 @@
 //! scheduler, and serves the peer's own requests from the shared store.
 
 use crate::shared::Shared;
-use crate::wire::{self, Malformed, Message, PeerRecord};
+use crate::wire::{self, Identity, Malformed, Message, PeerRecord};
 use crate::PeerStream;
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
@@ -51,6 +51,8 @@ pub(crate) enum Event {
     Header {
         media_type: u32,
         block_ms: u32,
+        /// To pass on, if the scheduler accepts it.
+        body: Option<Box<[u8]>>,
     },
     Map(Window),
     Block {
@@ -125,9 +127,13 @@ struct Outbox {
     room: usize,
     buffer: Vec<u8>,
     written: usize,
-    /// Blocks to upload, and how far the first one has got.
-    uploads: VecDeque<(u32, Bytes)>,
+    /// Blocks to upload. They stay in the store until their turn, which bounds their memory.
+    uploads: VecDeque<u32>,
+    /// The block being sent, and how far it has got.
+    sending: Option<(u32, Bytes)>,
     offset: usize,
+    /// Media bytes in `buffer`, and where the last one ends.
+    media: (usize, usize),
     /// When the peer last took data, or had none waiting.
     moving_at: Instant,
     /// Whether the peer has had a map from us.
@@ -147,6 +153,7 @@ impl Outbox {
             self.moving_at = Instant::now();
         } else if self.written > 0 {
             self.buffer.drain(..self.written);
+            self.media.1 = self.media.1.saturating_sub(self.written);
             self.written = 0;
         }
         wire::scramble(&mut message, self.key);
@@ -154,17 +161,30 @@ impl Outbox {
         (self.buffer.len() <= MAX_ANSWERS).then_some(())
     }
 
-    /// Put more media in an empty buffer. Returns how many bytes of it.
-    fn refill(&mut self) -> usize {
-        if !self.is_empty() || self.uploads.is_empty() {
-            return 0;
+    /// Put more media in an empty buffer.
+    fn refill(&mut self, shared: &Shared) {
+        if !self.is_empty() || (self.uploads.is_empty() && self.sending.is_none()) {
+            return;
         }
         self.buffer.clear();
         self.written = 0;
         self.moving_at = Instant::now();
         let mut added = 0;
         for _ in 0..WRITE_BATCH {
-            let Some((id, media)) = self.uploads.front() else {
+            if self.sending.is_none() {
+                let Some(id) = self.uploads.pop_front() else {
+                    break;
+                };
+                let Some(media) = shared.block(id) else {
+                    // Too old by now.
+                    let mut message = wire::unavailable(id);
+                    wire::scramble(&mut message, self.key);
+                    self.buffer.extend(message);
+                    continue;
+                };
+                self.sending = Some((id, media));
+            }
+            let Some((id, media)) = &self.sending else {
                 break;
             };
             let (buffer, key) = (&mut self.buffer, self.key);
@@ -172,27 +192,26 @@ impl Outbox {
             added += next - self.offset;
             self.offset = next;
             if next >= media.len() {
-                self.uploads.pop_front();
+                self.sending = None;
                 self.offset = 0;
             }
         }
-        added
+        self.media = (added, self.buffer.len());
     }
 
-    fn wrote(&mut self, len: usize) {
+    /// Returns the media bytes that are now on their way.
+    fn wrote(&mut self, len: usize) -> usize {
         self.written += len;
         self.moving_at = Instant::now();
+        if self.written < self.media.1 {
+            return 0;
+        }
+        std::mem::take(&mut self.media).0
     }
 
-    /// Forget blocks that the peer no longer wants, except one that is partly sent.
-    fn drop_before(&mut self, window_start: u32) {
-        let started = self.offset > 0;
-        let mut first = true;
-        self.uploads.retain(|(id, _)| {
-            let keep = *id >= window_start || (started && first);
-            first = false;
-            keep
-        });
+    fn is_queued(&self, id: u32) -> bool {
+        let sending = self.sending.as_ref().is_some_and(|(sent, _)| *sent == id);
+        sending || self.uploads.contains(&id)
     }
 }
 
@@ -211,15 +230,18 @@ impl Session {
             buffer: Vec::new(),
             written: 0,
             uploads: VecDeque::new(),
+            sending: None,
             offset: 0,
+            media: (0, 0),
             moving_at: Instant::now(),
             mapped: false,
         };
+        let me = self.shared.me();
         // Whatever ended it, the scheduler treats every peer failure the same way.
-        let _ = self.drive(&mut reader, &mut writer, &mut out).await;
+        let _ = self.drive(&me, &mut reader, &mut writer, &mut out).await;
         let _ = timeout(Duration::from_secs(1), async {
             // Finish the messages already begun, or the peer could not read the goodbye.
-            let quit = wire::quit(self.channel, &self.shared.me());
+            let quit = wire::quit(self.channel, &me);
             let _ = out.push(quit);
             let _ = writer.write_all(&out.buffer[out.written..]).await;
             let _ = writer.shutdown().await;
@@ -229,18 +251,20 @@ impl Session {
 
     async fn drive(
         &mut self,
+        me: &Identity,
         reader: &mut (impl AsyncReadExt + Unpin),
         writer: &mut (impl AsyncWriteExt + Unpin),
         out: &mut Outbox,
     ) -> Option<()> {
-        let me = self.shared.me();
         let receive_key = wire::scramble_key(me.port);
         if let Opening::Call(_) = self.opening {
-            out.push(wire::connect(self.channel, &me))?;
+            out.push(wire::connect(self.channel, me))?;
         }
         let mut buffer = vec![0u8; READ_BUFFER].into_boxed_slice();
         let mut filled = 0;
-        let (mut accepted, mut served) = (false, false);
+        // The peer's id, once the handshake is over.
+        let mut accepted = None;
+        let mut served = false;
         let mut deadline = Instant::now() + ACCEPT_TIMEOUT;
         let mut window: Option<(u32, usize)> = None;
         let mut blocks = Assembler::default();
@@ -253,14 +277,7 @@ impl Session {
         maps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut lists = tokio::time::interval_at(Instant::now() + LIST_INTERVAL, LIST_INTERVAL);
         loop {
-            let media = out.refill();
-            if media > 0 {
-                let counters = &self.shared.counters;
-                counters.uploaded.fetch_add(media as u64, Relaxed);
-                if !std::mem::replace(&mut served, true) {
-                    counters.peers_served.fetch_add(1, Relaxed);
-                }
-            }
+            out.refill(&self.shared);
             let stuck = out.moving_at + WRITE_TIMEOUT;
             tokio::select! {
                 read = reader.read(&mut buffer[filled..]) => {
@@ -275,10 +292,10 @@ impl Session {
                         at += len;
                         wire::scramble(message, receive_key);
                         let message = wire::parse(message).ok()?;
-                        if !accepted {
-                            match self.greet(&message, out).await? {
+                        if accepted.is_none() {
+                            match self.greet(me, &message, out).await? {
                                 Some(record) => {
-                                    accepted = true;
+                                    accepted = Some(record.id);
                                     self.emit(Event::Accepted(record)).await?;
                                 }
                                 None => self.answer(&message, out)?,
@@ -292,10 +309,8 @@ impl Session {
                                 Some(Event::Peers(peers))
                             }
                             Message::StreamHeader { media_type, block_ms, body } => {
-                                if body.len() <= MAX_HEADER {
-                                    self.shared.set_header(body);
-                                }
-                                Some(Event::Header { media_type, block_ms })
+                                let body = (body.len() <= MAX_HEADER).then(|| body.into());
+                                Some(Event::Header { media_type, block_ms, body })
                             }
                             Message::Map(map) if map.channel == self.channel => {
                                 let entries: Vec<_> = map.blocks().collect();
@@ -322,12 +337,17 @@ impl Session {
                     }
                     buffer.copy_within(at..filled, 0);
                     filled -= at;
-                    if accepted && at > 0 {
+                    if accepted.is_some() && at > 0 {
                         deadline = Instant::now() + IDLE_TIMEOUT;
                     }
                 }
                 wrote = writer.write(&out.buffer[out.written..]), if !out.is_empty() => {
-                    out.wrote(wrote.ok().filter(|wrote| *wrote > 0)?);
+                    let media = out.wrote(wrote.ok().filter(|wrote| *wrote > 0)?);
+                    self.shared.counters.uploaded.fetch_add(media as u64, Relaxed);
+                    if let (Some(id), false, true) = (accepted, served, media > 0) {
+                        served = true;
+                        self.shared.add_served(id);
+                    }
                 }
                 request = self.requests.recv() => {
                     // A closed channel means the scheduler has dropped this peer.
@@ -340,13 +360,13 @@ impl Session {
                     blocks.want(&ids);
                     out.push(wire::block_request(&ids, start, len))?;
                 }
-                _ = maps.tick(), if accepted => {
+                _ = maps.tick(), if accepted.is_some() => {
                     if let Some(map) = self.shared.map(self.channel, self.seen_as) {
                         out.push(map)?;
                         out.mapped = true;
                     }
                 }
-                _ = lists.tick(), if accepted && self.shared.window().is_some() => {
+                _ = lists.tick(), if accepted.is_some() && self.shared.window().is_some() => {
                     out.push(self.peer_list(wire::MAX_LISTED))?;
                 }
                 () = sleep_until(deadline) => return None,
@@ -359,6 +379,7 @@ impl Session {
     /// inside if the message was no part of it.
     async fn greet(
         &mut self,
+        me: &Identity,
         message: &Message<'_>,
         out: &mut Outbox,
     ) -> Option<Option<PeerRecord>> {
@@ -367,7 +388,7 @@ impl Session {
                 if *channel_low != self.channel & 0x00ff_ffff {
                     return None;
                 }
-                out.push(wire::header_request(self.channel, &self.shared.me()))?;
+                out.push(wire::header_request(self.channel, me))?;
                 Some(Some(remote))
             }
             (Opening::Call(_), Message::Peers(peers)) => {
@@ -392,8 +413,7 @@ impl Session {
                     out.push(self.peer_list(wire::MAX_LISTED))?;
                     return None;
                 }
-                let me = self.shared.me();
-                out.push(wire::accept(self.channel, &me))?;
+                out.push(wire::accept(self.channel, me))?;
                 // A player takes a list for a refusal until it has seen a map.
                 if let Some(map) = self.shared.map(self.channel, self.seen_as) {
                     out.push(map)?;
@@ -401,7 +421,7 @@ impl Session {
                     out.push(self.peer_list(LIST_ON_ACCEPT))?;
                 }
                 if self.shared.header().is_none() {
-                    out.push(wire::header_request(self.channel, &me))?;
+                    out.push(wire::header_request(self.channel, me))?;
                 }
                 // Others get the address that the connection came from, whatever it claims.
                 let port = match claimed.external.port() {
@@ -434,15 +454,15 @@ impl Session {
             Message::PeersWanted => out.push(self.peer_list(wire::MAX_LISTED)),
             Message::StatisticsWanted => out.push(self.shared.statistics(self.channel)),
             Message::BlocksWanted(wanted) => {
-                out.drop_before(wanted.window_start);
+                out.uploads.retain(|id| *id >= wanted.window_start);
                 let mut declined = 0;
                 for id in wanted.blocks() {
-                    if out.uploads.iter().any(|(queued, _)| *queued == id) {
+                    if out.is_queued(id) {
                         continue;
                     }
                     match self.shared.block(id) {
-                        Some(media) if out.uploads.len() < MAX_UPLOADS => {
-                            out.uploads.push_back((id, media));
+                        Some(_) if out.uploads.len() < MAX_UPLOADS => {
+                            out.uploads.push_back(id);
                         }
                         // The rest of an absurd request goes unanswered.
                         _ if declined < MAX_UPLOADS => {
@@ -607,7 +627,7 @@ mod tests {
             external: SocketAddrV4::new([198, 51, 100, last].into(), 4000),
             link_type: wire::LINK_NAT,
         };
-        let shared = Arc::new(Shared::new(identity(1), None));
+        let shared = Arc::new(Shared::new(identity(1), None, crate::testing::fake(vec![])));
         shared.set_window(1000, 112);
         let (events, mut incoming) = mpsc::channel(8);
         let (_requests, receiver) = mpsc::channel(1);
@@ -642,6 +662,48 @@ mod tests {
             panic!()
         };
         assert_eq!(record.external.ip().octets(), [203, 0, 113, 9]);
+    }
+
+    #[tokio::test]
+    async fn queued_uploads_hold_no_evicted_media_and_count_once_written() {
+        let upload = crate::Upload {
+            retention: Duration::from_secs(1),
+            max_bytes: 1 << 20,
+            max_inbound: tokio::sync::watch::channel(0).1,
+        };
+        let transport = crate::testing::fake(vec![]);
+        let shared = Shared::new(Identity::random(), Some(upload), transport);
+        shared.counters.block_ms.store(1000, Relaxed);
+        let evicted = Bytes::from(vec![1; 5000]);
+        shared.keep(1, evicted.clone(), false);
+        let mut out = Outbox {
+            key: 0,
+            room: TCP_MESSAGE,
+            buffer: Vec::new(),
+            written: 0,
+            uploads: [1, 9].into(),
+            sending: None,
+            offset: 0,
+            media: (0, 0),
+            moving_at: Instant::now(),
+            mapped: true,
+        };
+        shared.keep(9, vec![2; 5000].into(), false);
+        assert!(evicted.is_unique());
+        out.refill(&shared);
+        let first = wire::parse(&out.buffer[..13]);
+        assert_eq!(first, Ok(Message::Unavailable { block: 1 }));
+        assert_eq!(out.wrote(100), 0);
+        out.push(wire::unavailable(3)).unwrap();
+        // Everything but the message behind the media.
+        let rest = out.buffer.len() - 13;
+        assert_eq!(out.wrote(rest - 1), 0);
+        assert_eq!(out.wrote(1), 5000);
+        assert_eq!(out.wrote(13), 0);
+
+        shared.add_served([1; 8]);
+        shared.add_served([1; 8]);
+        assert_eq!(shared.counters.peers_served.load(Relaxed), 1);
     }
 
     /// Receive-path throughput: `cargo test --release --locked -p tvbus

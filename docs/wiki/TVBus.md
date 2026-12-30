@@ -64,12 +64,13 @@ and accepts connections. The [seeding settings](Seeding-and-Peers) control that:
 | Setting | Effect on TVBus |
 | --- | --- |
 | `OUTPACE_ENABLE_SEEDING=0` | Only download. Peers get nothing and can't connect. |
-| `OUTPACE_ENABLE_INBOUND=0` | Don't accept connections. Peers you connect to can still request media. |
+| `OUTPACE_ENABLE_INBOUND=0` | Don't accept connections. Peers you connect to can still request media. `outpace play` always works this way. |
 | `OUTPACE_MAX_INBOUND_PER_STREAM` | Most peers that may connect to you per channel: 16 by default, and at most 64. `OUTPACE_MAX_INBOUND` caps each channel too, but TVBus connections don't count towards its total. |
-| `OUTPACE_SEED_RETENTION_SECS`, `OUTPACE_SEED_STORE_BYTES` | How much recent media to keep in memory for others, per channel. |
-| `OUTPACE_PEER_LISTEN` | Only its IPv4 address applies. |
+| `OUTPACE_SEED_RETENTION_SECS`, `OUTPACE_SEED_STORE_BYTES` | How much recent media to keep for others, per channel. It always stays in memory, even with a disk cache. |
+| `OUTPACE_PEER_LISTEN` | Only its address applies, not its port. With an IPv6 address other than `[::]`, TVBus uses outgoing TCP only. |
 
 Each channel uses its own **random UDP port**, and the same TCP port when it accepts connections.
+It opens a second random UDP port when it first meets a peer that needs the other UDP protocol.
 There is nothing to forward, and Outpace doesn't ask your router to map these ports. Peers behind
 most home routers can still connect over UDP. A firewall that blocks outgoing UDP leaves only the
 TCP peers, which are often just a few cache servers.
@@ -86,6 +87,7 @@ random peer id for each start and never sends your local address.
 
 Private, loopback and other special addresses are refused. With an
 [outbound proxy](Outbound-Proxy) active, broker requests and peer connections go through it, UDP
-is off and no connections are accepted. Fewer channels play that way. The proxy also looks up the broker's host name, so Outpace can't check which address it leads to. If
+is off and no connections are accepted. Fewer channels play that way. When a `fallback` proxy takes
+over, Outpace also changes its peer id and stops giving out your public address. The proxy also looks up the broker's host name, so Outpace can't check which address it leads to. If
 your proxy can reach private services, block those destinations on the proxy.
 [Private peer mode](Private-Peer-Mode) refuses to start with TVBus on.

@@ -966,6 +966,7 @@ async fn play_tvbus(
     let provider = crate::tvbus_provider::TvbusProvider::new(
         &config,
         crate::store_policy::StorePolicy::from_config(&config),
+        crate::tvbus_provider::InboundSettings::from_config(&config),
         crate::session_policy::SessionPolicy::from_config(&config, None).fixed(),
     );
     eprintln!("outpace play: {id}");
@@ -973,7 +974,10 @@ async fn play_tvbus(
         eprintln!("outpace play: {e}");
         std::io::Error::other(e.to_string())
     })?;
-    let written = write_live(&mut *source).await;
+    let written = tokio::select! {
+        written = write_live(&mut *source) => written,
+        () = crate::runtime::interrupted() => Ok(()),
+    };
     // Tell the peers and the broker, even if the reader has gone.
     source.shutdown().await;
     Ok(written?)

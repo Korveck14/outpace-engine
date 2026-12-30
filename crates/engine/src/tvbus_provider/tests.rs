@@ -31,6 +31,11 @@ fn channel(scripts: Vec<Script>, media: fn(u32) -> Vec<u8>) -> Arc<Fake> {
     fake
 }
 
+fn seeding(config: &Config) -> Seeding {
+    let store = StorePolicy::from_config(config);
+    Seeding::new(config, store, InboundSettings::from_config(config))
+}
+
 fn provider(fake: Arc<Fake>) -> TvbusProvider {
     let policy = SessionPolicy {
         startup_buffer: StartupBufferConfig {
@@ -40,7 +45,7 @@ fn provider(fake: Arc<Fake>) -> TvbusProvider {
         ..SessionPolicy::default()
     };
     let config = Config::default();
-    let seeding = Seeding::new(&config, StorePolicy::from_config(&config));
+    let seeding = seeding(&config);
     TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1, seeding)
 }
 
@@ -222,9 +227,12 @@ async fn both_spellings_share_one_session() {
 
 #[tokio::test]
 async fn the_engine_transport_refuses_private_brokers_and_peers() {
-    let transport = EngineTransport {
-        bind: Ipv4Addr::LOCALHOST,
+    let config = Config {
+        peer_listen: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
     };
+    let settings = InboundSettings::from_config(&config);
+    let transport = EngineTransport { settings };
     let request = HttpRequest {
         url: "http://127.0.0.1:9/v1/new_peer".into(),
         headers: vec![],
@@ -268,14 +276,41 @@ fn uploads_follow_the_seeding_settings() {
     let upload = |change: fn(&mut Config)| {
         let mut config = Config::default();
         change(&mut config);
-        Seeding::new(&config, StorePolicy::from_config(&config)).upload()
+        seeding(&config).upload()
     };
+    let most = |change| *upload(change).unwrap().max_inbound.borrow();
     let defaults = upload(|_| {}).unwrap();
     assert_eq!(defaults.retention, Duration::from_secs(45));
-    assert_eq!((defaults.max_bytes, defaults.max_inbound), (128 << 20, 16));
-    assert_eq!(upload(|config| config.enable_seeding = false), None);
-    let outbound = upload(|config| config.enable_inbound = false).unwrap();
-    assert_eq!(outbound.max_inbound, 0);
-    let unlimited = upload(|config| config.max_inbound_per_stream = 0).unwrap();
-    assert_eq!(unlimited.max_inbound, 64);
+    assert_eq!(defaults.max_bytes, 128 << 20);
+    assert!(upload(|config| config.enable_seeding = false).is_none());
+    assert_eq!(most(|_| {}), 16);
+    assert_eq!(most(|config| config.enable_inbound = false), 0);
+    assert_eq!(most(|config| config.max_inbound_per_stream = 0), 64);
+    assert_eq!(most(|config| config.max_inbound_peers = 0), 1);
+}
+
+#[tokio::test]
+async fn open_channels_follow_inbound_changes() {
+    let mut config = Config::default();
+    let settings = InboundSettings::from_config(&config);
+    let store = StorePolicy::from_config(&config);
+    let upload = Seeding::new(&config, store, settings.clone()).upload();
+    let limit = upload.unwrap().max_inbound;
+    config.max_inbound_per_stream = 1;
+    settings.set_limits(&config);
+    assert_eq!(*limit.borrow(), 1);
+    config.enable_inbound = false;
+    config.peer_listen = "[::1]:8621".parse().unwrap();
+    settings.set_limits(&config);
+    assert_eq!(*limit.borrow(), 1, "only a reload changes the listener");
+    settings.set_listener(&config);
+    assert_eq!(*limit.borrow(), 0);
+
+    // An IPv6 address must not turn into every IPv4 address.
+    let transport = EngineTransport { settings };
+    assert!(transport.bind_udp().await.is_err());
+    assert!(transport.listen(0).await.is_err());
+    config.peer_listen = "[::]:8621".parse().unwrap();
+    transport.settings.set_listener(&config);
+    assert!(transport.bind_udp().await.is_ok());
 }

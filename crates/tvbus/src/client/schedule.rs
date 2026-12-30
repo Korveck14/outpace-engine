@@ -127,7 +127,11 @@ pub(super) struct Scheduler {
     kcp: Arc<OnceCell<Option<Host>>>,
     /// Connections that peers opened over TCP.
     callers: mpsc::Receiver<(Box<dyn PeerStream>, SocketAddrV4)>,
+    /// Gives connections to `callers`.
+    called: mpsc::Sender<(Box<dyn PeerStream>, SocketAddrV4)>,
     listening: JoinSet<()>,
+    /// Connections to accept at the moment.
+    max_inbound: usize,
     called_over_tcp: bool,
     next_inbound: u64,
     output: mpsc::Sender<Block>,
@@ -163,16 +167,12 @@ impl Scheduler {
         registration: Registration,
         transport: Arc<dyn Transport>,
         shared: Arc<Shared>,
-        mut sockets: Sockets,
+        sockets: Sockets,
         output: mpsc::Sender<Block>,
         behind: Duration,
     ) -> Self {
         let now = Instant::now();
         let (called, callers) = mpsc::channel(4);
-        let mut listening = JoinSet::new();
-        if let Some(listener) = sockets.listener.take() {
-            listening.spawn(listen(listener, called));
-        }
         let (events, incoming) = mpsc::channel(64);
         let mut scheduler = Self {
             behind,
@@ -182,7 +182,9 @@ impl Scheduler {
             sockets,
             kcp: Arc::default(),
             callers,
-            listening,
+            called,
+            listening: JoinSet::new(),
+            max_inbound: 0,
             called_over_tcp: false,
             next_inbound: INBOUND,
             output,
@@ -387,21 +389,18 @@ impl Scheduler {
             _ => {}
         }
         let crowded = self.outbound().1 >= MAX_PEERS;
-        let id_of = |event: &Event| match event {
-            Event::Accepted(record) => Some(record.id),
-            _ => None,
-        };
-        // Both sides may have connected to each other at once.
-        let known = id_of(&event).is_some_and(|id| {
-            let mut records = self.peers.values().filter_map(|peer| peer.record);
-            records.any(|record| record.id == id)
-        });
+        if let Event::Accepted(record) = &event {
+            if !self.settle_duplicate(key, record.id) {
+                self.forget_peer(key);
+                return None;
+            }
+        }
         // Events of a peer that was already given up are stale.
         let peer = self.peers.get_mut(&key)?;
         match event {
             Event::Accepted(record) => {
                 let outbound = peer.from.is_none();
-                if (crowded && outbound) || known {
+                if crowded && outbound {
                     self.forget_peer(key);
                     return None;
                 }
@@ -415,13 +414,20 @@ impl Scheduler {
             Event::Header {
                 media_type,
                 block_ms,
+                body,
             } => {
                 if media_type != MPEG_TS {
-                    if !self.received_any {
+                    // Whoever connected to us must not be able to end playback.
+                    if !self.received_any && peer.from.is_none() {
                         return Some(StreamError::UnsupportedMedia);
                     }
                     self.forget_peer(key);
-                } else if self.block_ms.is_none() {
+                    return None;
+                }
+                if let Some(body) = body {
+                    self.shared.set_header(&body);
+                }
+                if self.block_ms.is_none() {
                     self.set_block_ms(Some(block_ms));
                 }
             }
@@ -454,6 +460,23 @@ impl Scheduler {
         None
     }
 
+    /// Two peers may connect to each other at once. Both then have to keep the same
+    /// connection: the one that the peer with the lower id opened. Returns whether to keep the
+    /// new one, `key`, and otherwise drops the other.
+    fn settle_duplicate(&mut self, key: u64, id: [u8; 8]) -> bool {
+        let same = |peer: &Peer| peer.record.is_some_and(|record| record.id == id);
+        let other = self.peers.iter().find(|(_, peer)| same(peer));
+        let Some((&other, _)) = other else {
+            return true;
+        };
+        let ours = |key: u64| key < INBOUND;
+        if ours(key) == ours(other) || ours(key) != (self.shared.me().peer_id < id) {
+            return false;
+        }
+        self.forget_peer(other);
+        true
+    }
+
     fn unassign(&mut self, id: u32, key: u64) {
         if self
             .assigned
@@ -472,6 +495,7 @@ impl Scheduler {
     }
 
     fn maintain(&mut self, now: Instant) -> Option<StreamError> {
+        self.follow_policy();
         self.expire_requests(now);
         self.connect(now);
         self.position(now);
@@ -494,6 +518,43 @@ impl Scheduler {
         } else {
             StreamError::NoPeers
         })
+    }
+
+    /// Apply changes that the caller made to the transport and the inbound limit.
+    fn follow_policy(&mut self) {
+        if self.sockets.enet.is_some() && !self.transport.is_direct() {
+            self.sockets.enet = None;
+            self.kcp = Arc::default();
+        }
+        let limit = match (&self.sockets.enet, &self.shared.upload) {
+            (Some(_), Some(upload)) => *upload.max_inbound.borrow(),
+            _ => 0,
+        };
+        if limit == self.max_inbound {
+            return;
+        }
+        self.max_inbound = limit;
+        if let Some(enet) = &self.sockets.enet {
+            enet.set_max_inbound(limit);
+        }
+        if limit == 0 {
+            self.listening = JoinSet::new();
+        } else if self.listening.is_empty() {
+            let (transport, called) = (self.transport.clone(), self.called.clone());
+            let port = self.sockets.port;
+            self.listening.spawn(async move {
+                // Without a listener, peers can still connect over UDP.
+                if let Ok(listener) = transport.listen(port).await {
+                    listen(listener, called).await;
+                }
+            });
+        }
+        let inbound = self.peers.iter().filter(|(_, peer)| peer.from.is_some());
+        let mut inbound: Vec<u64> = inbound.map(|(key, _)| *key).collect();
+        inbound.sort_unstable();
+        for key in inbound.into_iter().skip(limit) {
+            self.forget_peer(key);
+        }
     }
 
     /// Work out the window that our own map covers. It has to follow the clock: other viewers
@@ -553,11 +614,7 @@ impl Scheduler {
         let mut due = now - self.reported_at >= STATUS_INTERVAL;
         if let Some(external) = self.sockets.enet.as_ref().and_then(Host::external) {
             // Without room for callers there is no point in being reachable.
-            let open = self
-                .shared
-                .upload
-                .is_some_and(|upload| upload.max_inbound > 0);
-            let mut link_type = if external.symmetric || !open {
+            let mut link_type = if external.symmetric || self.max_inbound == 0 {
                 wire::LINK_SYMMETRIC_NAT
             } else {
                 wire::LINK_NAT
@@ -605,12 +662,16 @@ impl Scheduler {
         if accepted >= TARGET_PEERS {
             return;
         }
+        // Peers that connected to us need no second connection.
+        let records = self.peers.values().filter_map(|peer| peer.record);
+        let connected: Vec<_> = records.map(|record| record.id).collect();
         while dialling < MAX_DIALS {
             let next = self
                 .candidates
                 .iter_mut()
                 .enumerate()
                 .filter(|(_, candidate)| !candidate.active && candidate.not_before <= now)
+                .filter(|(_, candidate)| !connected.contains(&candidate.record.id))
                 .min_by_key(|(_, candidate)| candidate.failures);
             let Some((index, candidate)) = next else {
                 break;
@@ -651,9 +712,9 @@ impl Scheduler {
     /// Serve a peer that connected to us, or send it elsewhere.
     fn answer(&mut self, link: Link, from: SocketAddrV4) {
         let inbound = || self.peers.values().filter_map(|peer| peer.from);
-        let most = self.shared.upload.map_or(0, |upload| upload.max_inbound);
+        let most = self.max_inbound;
         let same = inbound().filter(|other| other.ip() == from.ip()).count();
-        if inbound().count() >= most + MAX_TURNED_AWAY || same >= MAX_INBOUND_PER_IP {
+        if most == 0 || inbound().count() >= most + MAX_TURNED_AWAY || same >= MAX_INBOUND_PER_IP {
             return;
         }
         let full = inbound().count() >= most;
@@ -886,5 +947,99 @@ async fn dial(
         Some(link) = tcp => Some(link),
         Some(link) = datagrams => Some(link),
         else => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::fake;
+    use crate::wire::Identity;
+
+    fn scheduler() -> Scheduler {
+        let transport = fake(vec![]);
+        let shared = Arc::new(Shared::new(Identity::random(), None, transport.clone()));
+        let registration = Registration {
+            address: "sop://broker.example:80/11".parse().unwrap(),
+            peers: vec![],
+            block_ms: None,
+        };
+        let sockets = Sockets {
+            enet: None,
+            port: 0,
+            inbound: mpsc::channel(1).1,
+        };
+        let output = mpsc::channel(1).0;
+        Scheduler::new(
+            registration,
+            transport,
+            shared,
+            sockets,
+            output,
+            Duration::ZERO,
+        )
+    }
+
+    fn record(id: [u8; 8]) -> PeerRecord {
+        let external = SocketAddrV4::new([198, 51, 100, 9].into(), 4000);
+        PeerRecord {
+            id,
+            external,
+            internal_port: 5000,
+            internal_ip: [10, 0, 0, 9].into(),
+            link_type: wire::LINK_TCP_ONLY,
+            relay: None,
+        }
+    }
+
+    /// Add a session, not yet accepted. Returns its key.
+    fn add(scheduler: &mut Scheduler, id: [u8; 8], inbound: bool) -> u64 {
+        let record = record(id);
+        if inbound {
+            let (from, full) = (record.external, false);
+            let opening = Opening::Answer { from, full };
+            drop(scheduler.session(INBOUND, opening, Some(from)));
+            return INBOUND;
+        }
+        scheduler.add_candidates(vec![record]);
+        drop(scheduler.session(0, Opening::Call(record), None));
+        0
+    }
+
+    #[tokio::test]
+    async fn both_sides_keep_the_same_one_of_two_connections() {
+        for (theirs, kept_inbound) in [([0; 8], true), ([0xff; 8], false)] {
+            for inbound_first in [false, true] {
+                let mut scheduler = scheduler();
+                for inbound in [inbound_first, !inbound_first] {
+                    let key = add(&mut scheduler, theirs, inbound);
+                    scheduler.handle(key, Event::Accepted(record(theirs)));
+                }
+                let kept: Vec<_> = scheduler.peers.keys().copied().collect();
+                assert_eq!(kept, [if kept_inbound { INBOUND } else { 0 }]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_cannot_end_playback_or_replace_the_header() {
+        let header = |media_type| Event::Header {
+            media_type,
+            block_ms: 500,
+            body: Some(vec![media_type as u8; 24].into()),
+        };
+        let mut scheduler = scheduler();
+        let caller = add(&mut scheduler, [1; 8], true);
+        scheduler.handle(caller, Event::Accepted(record([1; 8])));
+        assert!(scheduler.handle(caller, header(2)).is_none());
+        assert!(scheduler.peers.is_empty());
+        scheduler.shared.set_window(1000, 112);
+        assert!(scheduler.shared.header().is_none());
+        let ours = add(&mut scheduler, [2; 8], false);
+        assert!(scheduler.handle(ours, header(MPEG_TS)).is_none());
+        assert_eq!(scheduler.shared.header().unwrap()[4], MPEG_TS as u8);
+        let ours = add(&mut scheduler, [2; 8], false);
+        let ended = scheduler.handle(ours, header(2));
+        assert_eq!(ended, Some(StreamError::UnsupportedMedia));
     }
 }

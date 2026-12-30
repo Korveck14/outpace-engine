@@ -68,6 +68,12 @@ pub trait Transport: Send + Sync + 'static {
     async fn post(&self, request: broker::HttpRequest) -> io::Result<broker::HttpReply>;
     /// Open a TCP connection to a peer.
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>>;
+    /// Whether traffic leaves from our own address. Once it does not, as when a proxy takes
+    /// over, the client forgets its public address, takes a new identity and stops using UDP
+    /// and accepting connections.
+    fn is_direct(&self) -> bool {
+        true
+    }
     /// Open a UDP socket on any port. An error means that UDP is not to be used.
     async fn bind_udp(&self) -> io::Result<Arc<dyn DatagramSocket>> {
         Err(io::ErrorKind::Unsupported.into())

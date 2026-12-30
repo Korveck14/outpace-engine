@@ -276,6 +276,47 @@ fn unread_data_is_bounded() {
     }
 }
 
+/// A peer that withholds one command must not make us hold much of what follows.
+#[test]
+fn data_out_of_order_is_bounded() {
+    for new in PROTOCOLS {
+        let mut net = Net::new(vec![new(4), new(4)], 0);
+        let slot = net.connect(0, 1, None);
+        net.run(200);
+        net.hosts[0].1.send(net.now, slot, &message(0, 1300));
+        let mut out = Vec::new();
+        let mut first = None;
+        let mut accepted = None;
+        // The sender hears nothing back, so repeat what it sends as new messages.
+        for index in 1..6_000 {
+            let now = net.now;
+            if net.hosts[0].1.can_send(slot) {
+                net.hosts[0].1.send(now, slot, &message(index, 1300));
+            }
+            while net.hosts[0].1.transmit(now, &mut out).is_some() {
+                if out.len() > 1300 && first.is_none() {
+                    first = Some(out.clone());
+                } else if first
+                    .as_ref()
+                    .is_none_or(|first| first.len() != out.len() || first[24..] != out[24..])
+                {
+                    net.hosts[1].1.receive(now, address(0), &mut out);
+                }
+            }
+            while net.hosts[1].1.transmit(now, &mut out).is_some() {
+                net.hosts[0].1.receive(now, address(1), &mut out);
+            }
+            accepted = accepted.or(net.hosts[1].1.accept());
+            net.now += 1;
+        }
+        let slot = accepted.unwrap().0;
+        let now = net.now;
+        net.hosts[1].1.receive(now, address(0), &mut first.unwrap());
+        let unread = net.hosts[1].1.pipe(slot).unread.len();
+        assert!(unread <= 256 * 1024 + 1300, "{unread}");
+    }
+}
+
 #[test]
 fn hostile_datagrams_do_no_harm() {
     let mut seed = 7u64;

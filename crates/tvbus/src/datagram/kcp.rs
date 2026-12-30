@@ -84,6 +84,8 @@ struct Peer {
 
     next_receive: u32,
     reordered: BTreeMap<u32, (u8, Vec<u8>)>,
+    /// Bytes in `reordered`.
+    held: usize,
     assembling: Vec<u8>,
     segments: usize,
     acks: Vec<(u32, u32)>,
@@ -112,6 +114,7 @@ impl Peer {
             timeout: INITIAL_TIMEOUT,
             next_receive: 0,
             reordered: BTreeMap::new(),
+            held: 0,
             assembling: Vec::new(),
             segments: 0,
             acks: Vec::new(),
@@ -125,6 +128,7 @@ impl Peer {
         self.queue.clear();
         self.sent.clear();
         self.reordered.clear();
+        self.held = 0;
         if !self.owned {
             self.pipe.released = true;
         }
@@ -218,17 +222,24 @@ impl Peer {
         if !repeat && (ahead >= RECEIVE_WINDOW || !self.pipe.has_room()) {
             return;
         }
+        let known = repeat || self.reordered.contains_key(&sequence);
+        let held = self.held + self.assembling.len();
+        if !known && ahead > 0 && !self.pipe.may_hold(held, payload.len()) {
+            return;
+        }
         self.acks.push((sequence, sent));
-        if repeat {
+        if known {
             return;
         }
         if ahead > 0 {
-            let waiting = self.reordered.entry(sequence);
-            waiting.or_insert_with(|| (remaining, payload.to_vec()));
+            self.held += payload.len();
+            self.reordered
+                .insert(sequence, (remaining, payload.to_vec()));
             return;
         }
         self.take(remaining, payload);
         while let Some((remaining, payload)) = self.reordered.remove(&self.next_receive) {
+            self.held -= payload.len();
             self.take(remaining, &payload);
         }
     }

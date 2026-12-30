@@ -1,27 +1,32 @@
 //! What a channel's sessions share: our identity, the blocks we can serve and who is connected.
 
 use crate::wire::{self, Identity, PeerRecord, Summary, Totals};
+use crate::Transport;
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// How much to upload, and to whom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Upload {
     /// Keep a block for this long after a newer one exists, but no longer than the window.
     pub retention: Duration,
     /// Memory for blocks to upload. Blocks not yet played count, but are not copied.
     pub max_bytes: usize,
-    /// Most connections to accept from other peers. Zero accepts none.
-    pub max_inbound: usize,
+    /// Most connections to accept from other peers. Zero accepts none. Changes apply to the
+    /// running channel, where lowering it ends the newest ones.
+    pub max_inbound: watch::Receiver<usize>,
 }
 
 /// A block that starts this far before the newest one belongs to a clock that has wrapped.
 const WRAPPED: u32 = 1 << 20;
+/// Served peers to remember, so that a returning one is not counted again.
+const MAX_SERVED: usize = 4096;
 
 #[derive(Default)]
 struct Store {
@@ -60,9 +65,13 @@ impl Counters {
 
 pub(crate) struct Shared {
     pub upload: Option<Upload>,
-    pub counters: Counters,
+    /// Apart from the rest, so that reading final statistics does not keep the media.
+    pub counters: Arc<Counters>,
     pub began: Instant,
-    me: Mutex<Identity>,
+    transport: Arc<dyn Transport>,
+    /// Who we are, and whether that is safe to say through a proxy.
+    me: Mutex<(Identity, bool)>,
+    served: Mutex<BTreeSet<[u8; 8]>>,
     store: Mutex<Store>,
     /// The channel's stream header, as another peer sent it.
     header: Mutex<Option<Box<[u8]>>>,
@@ -79,12 +88,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub fn new(me: Identity, upload: Option<Upload>) -> Self {
+    pub fn new(me: Identity, upload: Option<Upload>, transport: Arc<dyn Transport>) -> Self {
         Self {
             upload,
-            counters: Counters::default(),
+            counters: Arc::default(),
             began: Instant::now(),
-            me: Mutex::new(me),
+            transport,
+            me: Mutex::new((me, false)),
+            served: Mutex::default(),
             store: Mutex::default(),
             header: Mutex::default(),
             peers: Mutex::default(),
@@ -92,13 +103,21 @@ impl Shared {
         }
     }
 
+    /// Who we are at the moment. A session keeps the identity that it began with.
     pub fn me(&self) -> Identity {
-        *lock(&self.me)
+        let mut me = lock(&self.me);
+        if !me.1 && !self.transport.is_direct() {
+            // Nothing may link the proxy's address to ours.
+            *me = (Identity::random(), true);
+        }
+        me.0
     }
 
     pub fn set_reachability(&self, external: SocketAddrV4, link_type: u16) {
-        let mut me = lock(&self.me);
-        (me.external, me.link_type) = (external, link_type);
+        let (me, hidden) = &mut *lock(&self.me);
+        if !*hidden {
+            (me.external, me.link_type) = (external, link_type);
+        }
     }
 
     pub fn window(&self) -> Option<(u32, usize)> {
@@ -165,7 +184,9 @@ impl Shared {
 
     /// Keep a block for other peers, if we upload at all.
     pub fn keep(&self, id: u32, media: Bytes, keyframe: bool) {
-        let Some(upload) = self.upload else { return };
+        let Some(upload) = &self.upload else {
+            return;
+        };
         let block_ms = self.counters.block_ms.load(Relaxed).max(1);
         let most = upload.retention.as_millis() / u128::from(block_ms) + 1;
         let mut store = lock(&self.store);
@@ -195,6 +216,14 @@ impl Shared {
         }
     }
 
+    /// Count a peer that has received media.
+    pub fn add_served(&self, id: [u8; 8]) {
+        let mut served = lock(&self.served);
+        if served.len() < MAX_SERVED && served.insert(id) {
+            self.counters.peers_served.fetch_add(1, Relaxed);
+        }
+    }
+
     pub fn block(&self, id: u32) -> Option<Bytes> {
         let store = lock(&self.store);
         store.blocks.get(&id).map(|(media, _)| media.clone())
@@ -218,9 +247,9 @@ mod tests {
         let upload = Upload {
             retention: Duration::from_secs(10),
             max_bytes,
-            max_inbound: 0,
+            max_inbound: watch::channel(0).1,
         };
-        let shared = Shared::new(me, Some(upload));
+        let shared = Shared::new(me, Some(upload), crate::testing::fake(vec![]));
         shared.counters.block_ms.store(1000, Relaxed);
         shared
     }

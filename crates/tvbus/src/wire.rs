@@ -36,6 +36,28 @@ pub(crate) struct Identity {
     pub link_type: u16,
 }
 
+impl Identity {
+    /// Official players put most of the public address in the peer id and report the local
+    /// one; this client sends neither. The broker still sees the connection's source address,
+    /// and peers over UDP get the public one, as they need it to reach us.
+    pub fn random() -> Self {
+        let mut peer_id: [u8; 8] = rand::random();
+        peer_id[2] &= 0x7f;
+        let [a, b]: [u8; 2] = rand::random();
+        let ip = [10, 0, 0, 2].into();
+        // Without a socket the port only selects the key that peers scramble with.
+        let port = rand::random_range(10_000..60_000);
+        Self {
+            peer_id,
+            user_id: [a, b, 0, 0, 0, 0, 0, 0],
+            ip,
+            port,
+            external: SocketAddrV4::new(ip, port),
+            link_type: LINK_TCP_ONLY,
+        }
+    }
+}
+
 /// A peer offered by the broker or by another peer. `Debug` hides it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PeerRecord {

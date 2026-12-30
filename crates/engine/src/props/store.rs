@@ -379,6 +379,8 @@ pub struct Targets {
     pub session: Option<watch::Sender<Arc<SessionPolicy>>>,
     /// Inbound limits (`peer.inbound.max_*`), read at the next accept, admission and rechoke.
     pub seeds: Option<acestream_swarm::listen::SeedRegistry>,
+    /// The same limits for TVBus channels, when TVBus is on.
+    pub tvbus: Option<Arc<crate::tvbus_provider::InboundSettings>>,
     /// Seed store bounds, the VOD reserve and the reaper TTL (`store.seed.*`,
     /// `store.vod_disk_reserve_bytes`).
     pub store: Option<Arc<crate::store_policy::StorePolicy>>,
@@ -448,6 +450,9 @@ impl Targets {
         }
         if let Some(seeds) = &self.seeds {
             seeds.set_inbound_policy(crate::runtime::inbound_policy_from_config(config));
+        }
+        if let Some(tvbus) = &self.tvbus {
+            tvbus.set_limits(config);
         }
         if let Some(store) = &self.store {
             store.apply(config);

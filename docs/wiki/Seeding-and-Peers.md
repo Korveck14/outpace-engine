@@ -49,7 +49,7 @@ with `OUTPACE_PROXY_MODE=on` Outpace runs as a leecher with reciprocal upload, a
 `fallback` switch it stops announcing itself.
 
 Playback works in every mode. (edge) [TVBus](TVBus#peers-and-uploading) channels follow the same
-settings, but use their own ports.
+settings, but use their own ports and always keep seeded media in memory.
 
 ## The peer port
 

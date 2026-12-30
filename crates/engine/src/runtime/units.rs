@@ -96,6 +96,8 @@ impl RelaySources {
 pub(super) struct Shared {
     pub broadcasts: BroadcastState,
     pub seed_registry: SeedRegistry,
+    /// `None` while TVBus is off.
+    pub tvbus: Option<Arc<crate::tvbus_provider::InboundSettings>>,
     pub identity: Arc<acestream_wire::identity::Identity>,
     pub announce_port: watch::Sender<Option<u16>>,
     /// The reachability monitor, `None` while inbound is off.
@@ -744,6 +746,9 @@ impl Running {
                 self.shared.reachability.send_replace(None);
                 crate::alog!("[inbound] stopped");
             }
+        }
+        if let Some(tvbus) = &self.shared.tvbus {
+            tvbus.set_listener(config);
         }
         self.start_mapping(config).await;
         Ok(())

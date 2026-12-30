@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -172,6 +172,8 @@ pub struct Lan {
     /// Lose one datagram in this many, if not zero.
     pub lose_one_in: AtomicUsize,
     sent: AtomicUsize,
+    /// Whether every client is now behind a proxy.
+    pub proxied: AtomicBool,
 }
 
 impl Lan {
@@ -251,6 +253,10 @@ impl Listener for LanListener {
 
 #[async_trait]
 impl Transport for Node {
+    fn is_direct(&self) -> bool {
+        !self.lan.proxied.load(Relaxed)
+    }
+
     async fn post(&self, request: HttpRequest) -> io::Result<HttpReply> {
         self.others.post(request).await
     }
