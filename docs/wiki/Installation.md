@@ -423,7 +423,7 @@ macOS) and [rustup](https://rustup.rs). The repository pins its Rust version in
 git clone https://github.com/outpace-stream/outpace-engine.git outpace
 cd outpace
 git checkout v1.7.0          # or stay on main for the newest features
-cargo build --release --locked -p ace-engine --bin outpace
+cargo build --release --locked -p engine --bin outpace
 ./target/release/outpace --version
 ```
 
@@ -434,7 +434,7 @@ symbols stripped). It roughly halves the binary, which helps on routers and boar
 flash. To build the same way:
 
 ```bash
-cargo build --profile dist --locked -p ace-engine --bin outpace
+cargo build --profile dist --locked -p engine --bin outpace
 ./target/dist/outpace --version
 ```
 
@@ -457,7 +457,7 @@ Linux, FreeBSD and macOS and the system allocator elsewhere. `tools/release/allo
 prints the matching flag for a target, so this builds the same way as a release:
 
 ```bash
-cargo build --release --locked -p ace-engine --bin outpace $(sh tools/release/allocator-features.sh)
+cargo build --release --locked -p engine --bin outpace $(sh tools/release/allocator-features.sh)
 ```
 
 With glibc's allocator, resident memory tends to stay near its playback peak after streams end.
@@ -478,7 +478,7 @@ release binaries or any published image. It needs native Linux (cross-compiling 
 headers:
 
 ```bash
-cargo build --release --locked -p ace-engine --bin outpace --features srt
+cargo build --release --locked -p engine --bin outpace --features srt
 ```
 
 Build from a release tag, or from `main` for development.

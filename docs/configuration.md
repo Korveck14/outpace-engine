@@ -23,7 +23,7 @@ startup layers can set, resolved before any variable is parsed (design:
 
 Every layer is reduced to the environment's text form (booleans `true`/`false`, exact-`1`
 switches `1` or unset, lists comma-joined, maps as JSON) and read through
-`ace_swarm::config_env`, so all layers share each variable's parser and the merged result is
+`acestream_swarm::config_env`, so all layers share each variable's parser and the merged result is
 validated once, exactly as the environment alone was. An environment variable, including a
 deprecated alias, hides the file values of its property. With no file, no defaults file and no
 `--set`, nothing is installed and reads are the plain process environment.

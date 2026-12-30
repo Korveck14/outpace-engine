@@ -9,11 +9,11 @@ It has two parts:
 
 | Part | Where | Runs |
 |---|---|---|
-| Invariants and committed seeds | `crates/ace-fuzz` | Every `cargo test --workspace`, so ordinary CI |
+| Invariants and committed seeds | `crates/fuzz-invariants` | Every `cargo test --workspace`, so ordinary CI |
 | libFuzzer targets | `fuzz/` (separate workspace, nightly) | By hand, when you want a mutation campaign |
 
-`crates/ace-fuzz/src/lib.rs` holds one invariant function per target. The seed replay test
-(`crates/ace-fuzz/tests/corpus.rs`) feeds every file under `crates/ace-fuzz/corpus/<target>/`
+`crates/fuzz-invariants/src/lib.rs` holds one invariant function per target. The seed replay test
+(`crates/fuzz-invariants/tests/corpus.rs`) feeds every file under `crates/fuzz-invariants/corpus/<target>/`
 through it, and a positive-control test proves the seeds reach the parsers' accepted paths
 rather than only their rejection paths.
 
@@ -27,7 +27,7 @@ rather than only their rejection paths.
 | `media_resync` | MPEG-TS resync, PCR timing, startup gating, HLS segmentation | Resynced and gated outputs are packet-aligned and independent of chunk size; segments concatenate back to the input |
 | `tvbus_messages` | TVBus peer messages and channel addresses | Borrowed parts stay inside their message; a message is never accepted before its last byte; scrambling round-trips |
 
-Inputs are capped at 16 KiB (`ace_fuzz::MAX_INPUT`).
+Inputs are capped at 16 KiB (`fuzz_invariants::MAX_INPUT`).
 
 ## Running a campaign
 
@@ -39,7 +39,7 @@ cargo install cargo-fuzz --locked
 
 # From the repository root. The committed seeds are read-only input; new corpus
 # entries go to the gitignored fuzz/corpus/<target>/ directory.
-cargo +nightly fuzz run metadata fuzz/corpus/metadata crates/ace-fuzz/corpus/metadata \
+cargo +nightly fuzz run metadata fuzz/corpus/metadata crates/fuzz-invariants/corpus/metadata \
   -- -max_total_time=600 -max_len=16384
 ```
 
@@ -52,7 +52,7 @@ its input to `fuzz/artifacts/<target>/`; reproduce it with
 
 When a campaign finds a crash, fix the parser, then minimize the input
 (`cargo +nightly fuzz tmin <target> <file>`) and commit it under
-`crates/ace-fuzz/corpus/<target>/` with a descriptive name, so the regression runs in CI from
+`crates/fuzz-invariants/corpus/<target>/` with a descriptive name, so the regression runs in CI from
 then on. Seeds must be synthetic: never commit captured traffic, private captures, or
 anything containing a real content id or infohash (see the identifier hygiene rules in
 `AGENTS.md`).
