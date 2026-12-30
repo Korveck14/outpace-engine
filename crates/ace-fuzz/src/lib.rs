@@ -53,6 +53,44 @@ pub fn metadata(data: &[u8]) {
     }
 }
 
+/// TVBus peer messages. The length prefix is untrusted, and every borrowed part must stay
+/// inside the message it came from.
+pub fn tvbus_messages(data: &[u8]) {
+    use tvbus::wire::{self, Message};
+    if data.len() > MAX_INPUT {
+        return;
+    }
+    let mut rest = data;
+    while let Ok(Some(len)) = wire::message_len(rest) {
+        assert!(len >= 4);
+        let Some((message, tail)) = rest.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        // A message is never accepted before its last byte.
+        assert!(wire::parse(&message[..len - 1]).is_err());
+        let parsed = wire::parse(message);
+        match parsed {
+            Ok(Message::First { size, media, .. }) => assert!(media.len() <= size as usize),
+            Ok(Message::More { media, .. }) => assert_eq!(media.len(), len - 12),
+            Ok(Message::Peers(peers)) => assert_eq!(peers.iter().count(), (len - 14) / 28),
+            Ok(Message::Map(map)) => {
+                let blocks = map.blocks().count();
+                assert!(blocks == (len - 34) * 4 && blocks <= wire::MAX_WINDOW);
+            }
+            _ => {}
+        }
+        let mut scrambled = message.to_vec();
+        wire::scramble(&mut scrambled, data[0]);
+        assert_eq!(scrambled[..2], message[..2]);
+        wire::scramble(&mut scrambled, data[0]);
+        assert_eq!(wire::parse(&scrambled), parsed);
+    }
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = text.parse::<tvbus::Address>();
+    }
+}
+
 pub fn peer_frames(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;

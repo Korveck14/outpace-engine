@@ -118,7 +118,7 @@ build can rewrite `Cargo.lock`. Revert that before committing unless you changed
     `[dht]` or `[hls]`.
   - Use plain `eprintln!` only for output a person reads live, such as the startup banner and
     `outpace play` progress.
-  - The library crates (`ace-wire`, `ace-tracker`, `ace-peer`, `ace-media`) return errors
+  - The library crates (`ace-wire`, `ace-tracker`, `ace-peer`, `ace-media`, `tvbus`) return errors
     instead of logging.
 - **Exposed defaults:** be explicit in the PR when you change bind addresses, the peer listener,
   seeding, inbound serving, port mapping or cache paths.

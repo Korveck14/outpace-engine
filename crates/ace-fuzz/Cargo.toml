@@ -11,3 +11,4 @@ publish = false
 [dependencies]
 ace-wire = { path = "../ace-wire" }
 ace-media = { path = "../ace-media" }
+tvbus = { path = "../tvbus" }

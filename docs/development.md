@@ -23,6 +23,8 @@ The live byte path is built and proven against real public swarms:
 - protocol recovery and interop vectors are in place;
 - the `ace-wire`, `ace-tracker`, `ace-peer`, `ace-swarm`, `ace-media`, and
   `ace-engine` crates are in the workspace;
+- the `tvbus` crate can play public TVBus channels over TCP, but the engine does not use
+  it yet ([#877](https://github.com/outpace-stream/outpace-engine/issues/877));
 - the daemon can discover peers, connect, download live media, and serve it over
   the native API;
 - reciprocal upload, inbound seeding plumbing, signed broadcast origination,

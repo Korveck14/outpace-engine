@@ -25,6 +25,7 @@ rather than only their rejection paths.
 | `peer_frames` | peer-wire messages, AceStream and BitTorrent handshakes | Decoded frames re-encode byte-for-byte; a frame is never emitted before its last byte |
 | `peer_extensions` | `ut_metadata`, peer exchange, peer announce, window ranking | Messages round-trip; peer counts are bounded by input size; ranking order is stable |
 | `media_resync` | MPEG-TS resync, PCR timing, startup gating, HLS segmentation | Resynced and gated outputs are packet-aligned and independent of chunk size; segments concatenate back to the input |
+| `tvbus_messages` | TVBus peer messages and channel addresses | Borrowed parts stay inside their message; a message is never accepted before its last byte; scrambling round-trips |
 
 Inputs are capped at 16 KiB (`ace_fuzz::MAX_INPUT`).
 
@@ -42,7 +43,8 @@ cargo +nightly fuzz run metadata fuzz/corpus/metadata crates/ace-fuzz/corpus/met
   -- -max_total_time=600 -max_len=16384
 ```
 
-Replace `metadata` with `peer_frames`, `peer_extensions` or `media_resync`. A crash writes
+Replace `metadata` with `peer_frames`, `peer_extensions`, `media_resync` or
+`tvbus_messages`. A crash writes
 its input to `fuzz/artifacts/<target>/`; reproduce it with
 `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`.
 
