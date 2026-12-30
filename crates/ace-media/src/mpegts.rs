@@ -927,7 +927,8 @@ fn audio_pes_start(packet: &[u8]) -> bool {
 }
 
 /// Candidate access point: video PES start (PUSI) with random_access_indicator or a
-/// packet-local H.264 IDR / HEVC IRAP NAL or MPEG-2 I-picture header. These heuristics
+/// packet-local H.264 IDR / HEVC IRAP NAL, H.264 I-only access unit with an SPS, or MPEG-2
+/// I-picture header. These heuristics
 /// do not parse a complete picture or prove that its decoding dependencies are available.
 fn is_random_access_point(pkt: &[u8], codec: Option<VideoCodec>) -> bool {
     if !ts_pusi(pkt) {
@@ -946,7 +947,8 @@ fn ts_random_access_indicator(pkt: &[u8]) -> bool {
 }
 
 /// Scan packet-local PES elementary bytes for an Annex-B start code `00 00 01` followed
-/// by a keyframe NAL for the stream's `codec`: H.264 IDR (5), or HEVC IRAP (16..=21).
+/// by a keyframe NAL for the stream's `codec`: H.264 IDR (5) or [`h264_entry_point`]'s
+/// non-IDR form, or HEVC IRAP (16..=21).
 /// Parameter sets alone do not contain a picture and must not open the gate.
 /// The scan is codec-gated because the two codecs read the NAL-type bits differently (H.264 uses
 /// `byte & 0x1F`, HEVC uses `(byte >> 1) & 0x3F`), so an H.264 slice type would otherwise be
@@ -963,19 +965,38 @@ fn payload_has_irap(pkt: &[u8], codec: Option<VideoCodec>) -> bool {
     let Some(elementary) = video_pes_elementary_payload(&pkt[off..]) else {
         return false;
     };
-    if codec == VideoCodec::Mpeg2 {
-        return mpeg2_has_i_picture(elementary);
+    match codec {
+        VideoCodec::Mpeg2 => mpeg2_has_i_picture(elementary),
+        VideoCodec::H264 => h264_entry_point(elementary),
+        VideoCodec::Hevc => elementary
+            .windows(4)
+            .any(|w| w[..3] == [0, 0, 1] && matches!((w[3] >> 1) & 0x3F, 16..=21)),
     }
-    elementary.windows(4).any(|w| {
-        if w[0] != 0 || w[1] != 0 || w[2] != 1 {
-            return false;
+}
+
+/// An IDR slice, or a non-IDR entry point: an SPS in an access unit whose delimiter says that
+/// it has only I slices (`primary_pic_type` 0). Some encoders never send an IDR and repeat
+/// that pair at every GOP instead, without the random_access_indicator. The pair has to be in
+/// the first access unit, because output starts there.
+fn h264_entry_point(elementary: &[u8]) -> bool {
+    let (mut delimiters, mut only_i_slices, mut sps) = (0, false, false);
+    for (at, w) in elementary.windows(4).enumerate() {
+        if w[..3] != [0, 0, 1] {
+            continue;
         }
-        match codec {
-            VideoCodec::Mpeg2 => false,
-            VideoCodec::H264 => matches!(w[3] & 0x1F, 5),
-            VideoCodec::Hevc => matches!((w[3] >> 1) & 0x3F, 16..=21),
+        match w[3] & 0x1F {
+            5 => return true,
+            7 if delimiters == 1 => sps = true,
+            9 => {
+                delimiters += 1;
+                if delimiters == 1 {
+                    only_i_slices = elementary.get(at + 4).is_some_and(|byte| byte >> 5 == 0);
+                }
+            }
+            _ => {}
         }
-    })
+    }
+    only_i_slices && sps
 }
 
 /// Borrow elementary bytes after a complete packet-local video PES header, bounded by
@@ -2511,6 +2532,65 @@ mod tests {
         let idr = gate.push(&ts(VIDEO_PID, true, false, &pes_nal(&[0x65, 0x88])));
         assert_eq!(packet_count(&idr), 3, "an actual IDR opens the gate");
         assert_eq!(pid_of(&idr[2 * TS_PACKET_LEN..]), VIDEO_PID);
+    }
+
+    /// Start of an H.264 access unit: delimiter with this `primary_pic_type`, then the NALs.
+    fn h264_unit(primary_pic_type: u8, nals: &[&[u8]]) -> Vec<u8> {
+        let mut pes = pes_nal(&[0x09, primary_pic_type << 5 | 0x10]);
+        for nal in nals {
+            pes.extend_from_slice(&[0, 0, 1]);
+            pes.extend_from_slice(nal);
+        }
+        pes
+    }
+
+    #[test]
+    fn gate_opens_on_an_i_picture_with_sps_from_an_encoder_that_sends_no_idr() {
+        const SPS: &[u8] = &[0x67, 0x42, 0x00, 0x1E];
+        const PPS: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
+        const SLICE: &[u8] = &[0x41, 0x88];
+        let mut gate = gate_with_valid_video(0x1B);
+        for (primary_pic_type, nals, why) in [
+            (0, &[SLICE][..], "an I picture without an SPS"),
+            (1, &[SPS, PPS, SLICE], "an SPS before a P picture"),
+            (2, &[SPS, PPS, SLICE], "an SPS before a B picture"),
+            (7, &[SPS, PPS, SLICE], "an SPS before any picture"),
+            (
+                1,
+                &[SPS, SLICE, &[0x09, 0x10], SLICE],
+                "the SPS of a P picture",
+            ),
+            (
+                1,
+                &[SLICE, &[0x09, 0x10], SPS, PPS, SLICE],
+                "a P picture first in the packet",
+            ),
+        ] {
+            let held = h264_unit(primary_pic_type, nals);
+            let out = gate.push(&ts(VIDEO_PID, true, false, &held));
+            assert!(out.is_empty(), "{why} must not open the gate");
+        }
+        let entry = ts(VIDEO_PID, true, false, &h264_unit(0, &[SPS, PPS, SLICE]));
+        let out = gate.push_report(&entry);
+        assert_eq!(out.resumed, Some(GateResume::AccessPoint));
+        assert_eq!(packet_count(&out.bytes), 3, "PAT, PMT and the entry point");
+
+        // The same after a transport gap, and when the slice starts in the next packet.
+        gate.rearm_for_discontinuity();
+        let split = ts(VIDEO_PID, true, false, &h264_unit(0, &[SPS, PPS]));
+        let out = gate.push_report(&split);
+        assert_eq!(out.resumed, Some(GateResume::AccessPoint));
+
+        // Later pictures in the packet do not undo the entry point, and an IDR among them still is one.
+        for (primary_pic_type, nals) in [
+            (0, &[SPS, PPS, SLICE, &[0x09, 0x30], SLICE][..]),
+            (1, &[SLICE, &[0x09, 0x10], &[0x65, 0x88]]),
+        ] {
+            gate.rearm_for_discontinuity();
+            let unit = h264_unit(primary_pic_type, nals);
+            let out = gate.push_report(&ts(VIDEO_PID, true, false, &unit));
+            assert_eq!(out.resumed, Some(GateResume::AccessPoint));
+        }
     }
 
     #[test]

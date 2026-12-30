@@ -2376,6 +2376,34 @@ mod tests {
     }
 
     #[test]
+    fn video_with_neither_idr_nor_random_access_flag_segments_at_its_i_pictures() {
+        // PES header, then delimiter, SPS and a non-IDR slice.
+        let unit = |pcr, primary_pic_type: u8| {
+            let mut packet = pcr_packet(VIDEO_PID, pcr, false, false, 0);
+            let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+            pes.extend_from_slice(&[0, 0, 1, 0x09, primary_pic_type << 5 | 0x10]);
+            pes.extend_from_slice(&[0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 1, 0x41, 0x88]);
+            packet[12..12 + pes.len()].copy_from_slice(&pes);
+            packet
+        };
+        let p = clean_pkg(100);
+        p.feed(&pat(PMT_PID));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.feed(&unit(0, 1));
+        assert!(p.state.lock().unwrap().awaiting_access_point);
+        let first = unit(0, 0);
+        p.feed(&first);
+        p.feed(&unit(45_000, 1));
+        assert!(p.segment(0).is_none());
+        p.feed(&unit(108_000, 0));
+        let segment = p
+            .segment(0)
+            .expect("a segment that ends at the second I picture");
+        assert_eq!(segment.len(), 4 * TS_PACKET, "tables, I picture, P picture");
+        assert_eq!(&segment[2 * TS_PACKET..3 * TS_PACKET], &first);
+    }
+
+    #[test]
     fn clean_three_packet_ceiling_uses_next_access_point_as_boundary_lookahead() {
         let p = clean_pkg(3);
         let pat = pat(PMT_PID);
