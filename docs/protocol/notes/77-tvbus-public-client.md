@@ -3,8 +3,9 @@
 [Issue #877](https://github.com/outpace-stream/outpace-engine/issues/877)
 asks whether a second provider could feed the existing MPEG-TS pipeline.
 This note describes the public, unencrypted TVBus player protocol in enough
-detail to start a client: address decoding, broker registration, peer
-messages and block reconstruction. Outpace has no TVBus playback yet.
+detail to write a client: address decoding, broker registration, the three peer
+transports, relays, peer messages, block reconstruction and uploading. The
+`tvbus` crate implements it.
 
 Partner accounts, access codes, device authentication and premium content
 are out of scope. All identifiers, addresses and vectors here are synthetic.
@@ -16,7 +17,7 @@ from the official SDKs. Statements about Android refer to 651 unless noted.
 
 | Level | What it covers |
 | --- | --- |
-| **Live** | The broker request and both reply types, and TCP playback sessions made with an independent client. See [Live session](#live-session) |
+| **Live** | The broker request and both reply types, and playback sessions made with an independent client over TCP, the modified ENet and KCP, directly and through relays, in both directions. See [Live session](#live-session) and [Sessions with viewers](#sessions-with-viewers) |
 | **Executed** | Peer message layouts, both ciphers, availability maps, block receive and fragment sizing. The original functions ran offline with synthetic state |
 | **Static** | Everything else, read from the player code |
 
@@ -51,12 +52,11 @@ Maps arrived about once per block interval. A requested block took about 0.3
 seconds to arrive complete. The real block sizes were larger than the nominal
 size in the header.
 
-**Reachability is the main limit.** In a second run, 4 of 37 peers that
+**Reachability over TCP is poor.** In a second run, 4 of 37 peers that
 advertised TCP could be reached. Three accepted, all of them cache nodes, and
-one sent a peer list and closed. The rest timed out. No session with an
-ordinary viewer has been made. The test client was behind a VPN without
-inbound connections, so this is one sample, not a general rate. A TCP-only
-client may depend on cache nodes.
+one sent a peer list and closed. The rest timed out. The test client was behind
+a VPN without a forwarded port, so this is one sample, not a general rate. A
+TCP-only client may depend on cache nodes.
 
 ### Ten-minute run
 
@@ -78,7 +78,31 @@ connection after about 31 seconds, whether or not blocks had been requested
 recently. The reason is unknown. A client should keep several peers and
 reconnect.
 
-The run had no missed block, so recovery from one is still untested.
+The run had no missed block.
+
+### Sessions with viewers
+
+On the same day the `tvbus` crate, with all three transports, uploading and
+inbound connections, played the channel again behind the same VPN.
+
+| Measured | 300 s, all transports | 60 s, no TCP |
+| --- | --- | --- |
+| Blocks | 620, none missing | 149, none missing |
+| Continuity errors | 0 | 0 |
+| Peers at the end | 13 | 12 |
+| Uploaded | 242 kB | not recorded |
+
+Most peers were ordinary viewers, some of them reached through a relay. Viewers
+also connected to the client over ENet, supplied blocks to it on those
+connections, and requested blocks from it. The first `VERIFY` gave the client
+its external address.
+
+Two things only showed up live:
+
+- **A cache node denies every block until it has received a `29` map**, even
+  blocks in its own map. Send a map before the first `3c`.
+- **A calling player treats a `16` as a refusal until it has received a `29`.**
+  A listener must therefore send `01`, then `29`, and only then `16`.
 
 ## Conventions
 
@@ -201,6 +225,17 @@ A startup probe produces the value. `81` means the UDP port mapping kept the
 same port, and it was the live value. Android forces `82` for TCP only and
 `84` for KCP only.
 
+Bits 4 to 7 matter in one case: a high nibble of 6, as in `96` and `98`, means
+unreachable. A peer is otherwise usable if a low bit is set or if there is a
+relay for it. The Android player then prefers TCP if bit 1 is set, KCP if bit 2
+is set, and ENet otherwise. `80` therefore means that the peer is behind a
+symmetric NAT and needs a relay. Bit 1 is added once the player has seen an
+inbound TCP connection. Cache nodes with TCP and KCP reported `22`.
+
+A client can skip the probe, which needs the vendor's servers. The
+[`VERIFY`](#modified-enet) of each ENet peer contains the client's external
+address. Different ports from different peers mean a symmetric NAT.
+
 | Probe result | Android 651 | Darwin 555 |
 | --- | ---: | ---: |
 | UDP, same port | 81 | 81 |
@@ -226,8 +261,22 @@ Android, `-500`. Their meanings are unknown. Check `result_code` before using
 any peer.
 
 Other broker verbs are `peer_status`, `del_peer`, `new_channel` and
-`del_channel`. Players send the first two. No player code path was found that
-sends the last two.
+`del_channel`. No player code path was found that sends the last two.
+
+### Status and leaving
+
+Both use the same envelope and body as `new_peer`, and their replies are not
+needed for playback. `del_peer` identifies the peer and channel only.
+`peer_status` is sent every 60 seconds and when the external address or link type
+changes. It adds these decimal strings:
+
+| Field | Value |
+| --- | --- |
+| `external_ip`, `external_port`, `link_type` | As now known |
+| `peers`, `lifetime`, `buffer` | Connected peers, seconds since start, buffered blocks |
+| `download_rate`, `upload_rate` | Bytes per second |
+| `download_total`, `upload_total` | Bytes |
+| `download_bandwidth`, `upload_bandwidth` | Peak rates |
 
 ## Peer transport and scrambling
 
@@ -253,10 +302,115 @@ Two other modes exist. Clock synchronization uses no scrambling. Binary
 broker sessions leave the first 10 bytes in the clear and apply the body
 cipher to the rest.
 
-**Not recovered:** the packet format of the modified ENet transport, the KCP
-parameters and the relay exchange. A first client should use TCP and accept
-only peers whose `link_type` has bit 1 set. A client behind the default
-`81` probe result may be offered only peers that need the other transports.
+A player listens for TCP and ENet on the same port number and for KCP 500 ports
+higher. Peer records carry the port to use as it is.
+
+## Modified ENet
+
+Players call this transport "UDP". It is ENet with other header layouts, a
+per-packet session byte and relay commands. Integers are big-endian and times
+are in milliseconds. One datagram is one packet:
+
+```
+packet   0:2 receiver's peer index, ffff while unknown   2 command count
+         3 session   4:8 sender's clock   8: commands
+command  0 type   1 channel   2:4 length, header included
+         4:8 sequence number   8 flags, bit 0 = acknowledge   9:12 zero   12: body
+```
+
+The connector picks a random session byte, which both directions then use. A
+packet holds at most 32 commands and 1320 bytes. Connection commands use channel
+`ff` and messages use channel 1. Each channel has its own sequence numbers,
+starting at 1.
+
+| Type | Length | Name | Body, by offset from the command's start |
+| ---: | ---: | --- | --- |
+| 1 | 20 | `ACK` | 12:16 acknowledged sequence number, 16:20 the clock of the packet it came in. Flags 0, on the channel of the acknowledged command |
+| 2 | 44 | `CONNECT` | 12:14 sender's peer index, 14:16 MTU 1320, 16:20 window `c000`, 20:24 channel count 2, 24:32 bandwidth limits 0, 32:44 throttle settings 5000, 2 and 2 |
+| 3 | 52 | `VERIFY` | As `CONNECT`, then 44:48 the connector's external IPv4, 48:50 its port, 50:52 zero |
+| 4 | 12 | `DISCONNECT` | |
+| 5 | 12 | `PING` | Sent after 15 seconds without traffic. With peer index `ffff` it asks for an immediate `ACK` outside any connection |
+| 6 | 12 + data | `DATA` | One peer message |
+| 7 | 16 + data | Unreliable data | Never seen in use |
+| 8 | 32 + data | `FRAGMENT` | 12:16 first sequence number, 16:20 fragment count, 20:24 index, 24:28 total length, 28:32 offset. Each fragment has its own sequence number |
+| 9, 10 | | Bandwidth limit, throttle | Only affect unreliable data |
+| 11 | 68 | `RELAYED` | As `RELAY`, passed on by the relay |
+| 12 | 68 | `RELAY` | As `CONNECT`, then relay, origin and target, each as IPv4, port and two zero bytes |
+| 13 | 24 | Time | A query has zeros at 16:24. The reply repeats 12:16 and has the Unix time in ms at 16:20 and 20:24. Flags 0 |
+
+To connect, send `CONNECT` and wait for `VERIFY`. The player rejects a `VERIFY`
+whose channel count or throttle settings differ from its own. The listener's
+connection is open once its `VERIFY` is acknowledged. A repeated `CONNECT` from the
+same address with the same session byte is ignored.
+
+Every command with flag bit 0 is repeated until it is acknowledged. The timeout
+is the smoothed round trip, first 300 ms, plus four times its variation, and
+doubles with every repeat. Commands are handled in sequence order on each channel.
+
+Peer messages must fit one command. The player leaves room for 1300 bytes.
+
+### Connecting through a relay
+
+A NAT drops a `CONNECT` from a stranger, so a peer already connected to both
+sides announces it.
+
+1. The connector sends `RELAY` alone in a packet to the relay, and `CONNECT` to
+   the target. The first opens the relay path, the second its own NAT.
+2. The relay changes the type to `RELAYED`, fills in the connector's address if
+   the origin is zero, and sends the packet to the target if it is connected to it.
+3. The target sends `VERIFY` straight to the origin address, which opens its NAT.
+4. The connector continues as if its `CONNECT` had been answered.
+
+For peers learned from a `16` list, the relay is whoever sent the list. For peers
+from the broker it is `sn_ip` and `sn_port`. Relays should only announce to peers
+they are connected to, or they could be used to send traffic to anyone.
+
+### Vector
+
+`CONNECT` from peer index 0, with session byte `5a` and clock 0:
+
+```
+ffff 01 5a 00000000
+02 ff 002c 00000001 01 000000
+0000 0528 0000c000 00000002 00000000 00000000 00001388 00000002 00000002
+```
+
+## KCP
+
+This is stock KCP, whose integers are **little-endian**, behind a checksum:
+
+```
+datagram  0:4 CRC-32 (zlib) of the rest   4: segments
+segment   0:4 conversation   4 command   5 fragments still to come
+          6:8 window   8:12 clock   12:16 sequence   16:20 next expected
+          20:24 data length   24: data
+```
+
+Commands are `51` data, `52` acknowledgement, `53` window query and `54` window
+reply. The connector picks a random conversation number. Players use an MTU of
+1350 for the segments, 512-segment windows, no-delay mode with a 40 ms interval,
+fast resend after two skips, no congestion control and a minimum timeout of
+150 ms. They drop a connection after 10 seconds without a datagram.
+
+Each KCP message starts with two bytes: `01 00` opens the connection, `01 01`
+closes it and `01 02` precedes a peer message. The listener only accepts an
+opening datagram of exactly 30 bytes, which is one segment with `01 00`.
+
+To connect through a relay, send it this 16-byte datagram about once a second:
+
+```
+23 39 f3 97   01 04   target IPv4   target port, big-endian   23 39 f3 97
+```
+
+The relay sends the target the same layout with `98` for `97` and the sender's
+address. The target sends the two bytes `23 39` to that address, which opens its
+NAT.
+
+Opening datagram for conversation `04030201` and clock 0:
+
+```
+bead23d4 01020304 51 00 0002 00000000 00000000 00000000 02000000 0100
+```
 
 ## Peer messages
 
@@ -284,14 +438,15 @@ Players ignore unknown types after the handshake.
 1. The caller sends `05`.
 2. The listener replies `01`, or `02` with a reason. Reason 2 means a
    different channel. A full listener sends a peer list instead.
-3. After accepting, the listener may send an availability map and up to 10
-   peers.
+3. After accepting, the listener sends an availability map and then up to 10
+   peers, in that order.
 4. A client without a stream header sends `1c` and waits for `1d`.
 5. Both sides exchange `29` maps. The client then sends `3c` requests.
 
 While it waits for `01`, the caller must also handle `1c` and `29`. A `16` at
 this point is a refusal that offers other peers: the player saves the list and
-closes the connection. Versions 505 and older use a slightly different
+closes the connection. The player keeps to these rules after `01` too, until the
+first `29` arrives. Versions 505 and older use a slightly different
 handshake, which is not covered here.
 
 ### Connect and stream-header request, `05` and `1c`
@@ -332,7 +487,7 @@ The broker's JSON peers are packed into the same record:
 0:8    peer ID
 8:12   external IPv4         12:14  external port
 14:18  internal IPv4         18:20  internal port
-20:22  link type             22:28  zero
+20:22  link type             22:26  relay IPv4 or zero    26:28  relay port
 ```
 
 If a peer's external address equals your own, connect to its internal
@@ -435,6 +590,10 @@ The block size in `3d` selects the case:
 | `0` | The block exists but is empty. Any payload is discarded |
 | equal to the payload length | The whole block is in this message |
 | larger than the payload length | `3e` fragments follow |
+
+A peer that uploads answers `3c` in the order of the request. The window in its map has to follow the clock. A client that copies the
+window start of its peers can stand still if they in turn copied it from the
+client.
 
 The player marks a block complete as soon as it receives the fragment that
 ends at the block size. It does not check that the earlier fragments
@@ -557,15 +716,11 @@ removed. Outpace would use its own output path instead.
 
 ## What still needs work
 
-1. A session with an ordinary viewer, and whether that needs the modified
-   ENet transport, KCP or a relay.
-2. Retry timing and recovery after a missed block, and sessions longer than
-   ten minutes.
-3. Why role `40` peers close after about 31 seconds, and whether other peers
-   limit a client that never uploads.
-4. The minimum registration fields, and keeping a registration alive with
-   `peer_status`.
+1. Why role `40` peers close after about 31 seconds.
+2. The minimum registration fields.
+3. Whether players ever send unreliable data or fragments over ENet. Neither was
+   seen live.
+4. The original player has not been observed in a complete session of its own,
+   only as the other end of a connection.
 
-An engine adapter should feed contiguous MPEG-TS through `TsSource::next` and
-report skipped blocks through `TsSource::take_discontinuity`. Keep captures
-and real addresses private.
+Keep captures and real addresses private.
