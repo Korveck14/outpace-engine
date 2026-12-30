@@ -24,7 +24,7 @@ The live byte path is built and proven against real public swarms:
 - the `acestream-wire`, `acestream-tracker`, `acestream-peer`, `acestream-swarm`, `media`, and
   `engine` crates are in the workspace. The `acestream-*` crates implement the AceStream
   network; plain names are shared code;
-- the `tvbus` crate plays public TVBus channels over TCP, behind the opt-in `tvbus`
+- the `tvbus` crate plays public TVBus channels over TCP and UDP, behind the opt-in `tvbus`
   network ([#877](https://github.com/outpace-stream/outpace-engine/issues/877));
 - the daemon can discover peers, connect, download live media, and serve it over
   the native API;

@@ -48,7 +48,8 @@ An active [outbound proxy](Outbound-Proxy) also stops inbound serving from being
 with `OUTPACE_PROXY_MODE=on` Outpace runs as a leecher with reciprocal upload, and after a
 `fallback` switch it stops announcing itself.
 
-Playback works in every mode.
+Playback works in every mode. (edge) [TVBus](TVBus#peers-and-uploading) channels follow the same
+settings, but use their own ports.
 
 ## The peer port
 

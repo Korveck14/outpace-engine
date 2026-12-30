@@ -1248,6 +1248,8 @@ pub async fn build_runtime(
     }
     if config.enable_tvbus {
         registry.register(Arc::new(crate::tvbus_provider::TvbusProvider::new(
+            &config,
+            store_policy.clone(),
             session_policy.clone(),
         )));
     }

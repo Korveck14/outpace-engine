@@ -39,7 +39,9 @@ fn provider(fake: Arc<Fake>) -> TvbusProvider {
         },
         ..SessionPolicy::default()
     };
-    TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1)
+    let config = Config::default();
+    let seeding = Seeding::new(&config, StorePolicy::from_config(&config));
+    TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1, seeding)
 }
 
 fn first_id(chunk: &[u8]) -> u32 {
@@ -220,14 +222,60 @@ async fn both_spellings_share_one_session() {
 
 #[tokio::test]
 async fn the_engine_transport_refuses_private_brokers_and_peers() {
+    let transport = EngineTransport {
+        bind: Ipv4Addr::LOCALHOST,
+    };
     let request = HttpRequest {
         url: "http://127.0.0.1:9/v1/new_peer".into(),
         headers: vec![],
         body: vec![],
     };
-    let error = EngineTransport.post(request).await.unwrap_err();
+    let error = transport.post(request).await.unwrap_err();
     assert!(!error.to_string().contains("127.0.0.1"));
     let peer = "127.0.0.1:9".parse().unwrap();
-    let error = EngineTransport.dial(peer).await.err().unwrap();
+    let error = transport.dial(peer).await.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+    // A datagram for a private address is dropped, and so is one from there.
+    let ours = transport.bind_udp().await.unwrap();
+    let port = ours.local_port();
+    let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(there) = other.local_addr().unwrap() else {
+        panic!()
+    };
+    let sent = std::future::poll_fn(|cx| ours.poll_send_to(cx, b"x", there)).await;
+    assert!(sent.is_ok());
+    other.send_to(b"x", ("127.0.0.1", port)).await.unwrap();
+    let mut buffer = [0; 16];
+    let quiet = Duration::from_millis(200);
+    let received = async {
+        let mut read = ReadBuf::new(&mut buffer);
+        std::future::poll_fn(|cx| ours.poll_recv_from(cx, &mut read)).await
+    };
+    assert!(tokio::time::timeout(quiet, received).await.is_err());
+    let mut buffer = [0; 16];
+    let received = other.recv_from(&mut buffer);
+    assert!(tokio::time::timeout(quiet, received).await.is_err());
+    // Callers use the same port over TCP.
+    let mut listener = transport.listen(port).await.unwrap();
+    let call = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let (_caller, accepted) = tokio::join!(call, listener.accept());
+    assert!(accepted.is_ok());
+}
+
+#[test]
+fn uploads_follow_the_seeding_settings() {
+    let upload = |change: fn(&mut Config)| {
+        let mut config = Config::default();
+        change(&mut config);
+        Seeding::new(&config, StorePolicy::from_config(&config)).upload()
+    };
+    let defaults = upload(|_| {}).unwrap();
+    assert_eq!(defaults.retention, Duration::from_secs(45));
+    assert_eq!((defaults.max_bytes, defaults.max_inbound), (128 << 20, 16));
+    assert_eq!(upload(|config| config.enable_seeding = false), None);
+    let outbound = upload(|config| config.enable_inbound = false).unwrap();
+    assert_eq!(outbound.max_inbound, 0);
+    let unlimited = upload(|config| config.max_inbound_per_stream = 0).unwrap();
+    assert_eq!(unlimited.max_inbound, 64);
 }
