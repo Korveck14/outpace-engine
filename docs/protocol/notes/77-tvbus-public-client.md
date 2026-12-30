@@ -16,19 +16,47 @@ from the official SDKs. Statements about Android refer to 651 unless noted.
 
 | Level | What it covers |
 | --- | --- |
-| **Live** | The Android 651 broker request and the error reply, seen with the official demo channels |
+| **Live** | The broker request and both reply types, and one TCP playback session made with an independent client. See [Live session](#live-session) |
 | **Executed** | Peer message layouts, both ciphers, availability maps, block receive and fragment sizing. The original functions ran offline with synthetic state |
 | **Static** | Everything else, read from the player code |
 
-**No successful session has been captured.** Both official Android demos
-returned HTTP 200 with `result_code` `"-104"` (channel offline). The desktop
-demo brokers timed out. A successful registration, handshake or block
-transfer has never been observed on the wire.
+Both official Android demos returned HTTP 200 with `result_code` `"-104"`
+(channel offline), and the desktop demo brokers timed out. The live session
+used another public channel, which is not identified here. The original
+player has not been observed in a successful session.
 
 For the executed checks, Android 651 x86-64 functions ran in an emulator
 against an independent codec: 166 comparisons, no mismatches. The
 fragment-sizing helpers of both players were swept separately (see
 [Fragment sizes](#fragment-sizes)).
+
+## Live session
+
+On 2026-12-30 a small independent client, written from this note, registered
+with a broker over plain HTTP and fetched media from two peers over TCP. It
+sent no access code or account. Both peers were cache nodes running version
+652.
+
+| Checked | Result |
+| --- | --- |
+| Registration | Accepted with a random `peer_id` and without `git_hash`, `app_hash`, `device_id`, `msg_rand` and similar fields |
+| Scrambling, `05`, `01`, `1c`, `1d`, `16`, `29`, `3c`, `3d`, `3e` | Worked as described below |
+| Media | 90 consecutive blocks, each a whole number of 188-byte packets starting with a sync byte. No continuity errors. H.264 and AAC decoded |
+| Fragments | 19,327 fragments matched the sizing formula with P = 1440 |
+| Block clock | Window starts were 3 to 6 blocks behind the 32-bit Unix millisecond clock divided by the block interval |
+| Keyframe bit | Set on exactly the 22 blocks that contained an H.264 SPS, out of 90 |
+| Unavailable block | One request was answered with size `ffffffff` |
+
+Maps arrived about once per block interval. A requested block took about 0.3
+seconds to arrive complete. The real block sizes were larger than the nominal
+size in the header.
+
+**Reachability is the main limit.** In a second run, 4 of 37 peers that
+advertised TCP could be reached. Three accepted, all of them cache nodes, and
+one sent a peer list and closed. The rest timed out. No session with an
+ordinary viewer has been made. The test client was behind a VPN without
+inbound connections, so this is one sample, not a general rate. A TCP-only
+client may depend on cache nodes.
 
 ## Conventions
 
@@ -79,7 +107,7 @@ because the `sop://` form does not carry them.
 
 Darwin 555 takes `user_id` from the host application instead. The official
 player's `peer_id` exposes most of the user's address. A new client can use
-random bytes, but it is unknown whether brokers check them.
+random bytes, which the live broker accepted.
 
 Vector: `peer_id` `0102030405060708` gives `sesskey` `f72cbeae6ad4c94a`.
 
@@ -133,8 +161,8 @@ Every value is a JSON string.
 The player also sends application, device and build details: `git_hash`,
 `app_name`, `app_name_1`, `app_name_2`, `app_version`, `app_hash`,
 `device_brand`, `device_model`, `device_id`, `device_os_version` and
-`msg_rand`. Which fields the broker requires is unknown. Public starts
-contained no `access_code`.
+`msg_rand`. The live broker did not require most of them. The minimum set is
+unknown. Public starts contained no `access_code`.
 
 ### Link type
 
@@ -419,7 +447,7 @@ fragments.
 
 This tests arithmetic only. Android's sender also refuses to send when the
 transport reports P ≤ 524 for the first fragment or P ≤ 512 for a later one.
-The budget used in a real session is unknown.
+The live TCP session used P = 1440.
 
 ## Vectors
 
@@ -505,15 +533,16 @@ Darwin uses `/live.ts`, Android uses `/mpegts_live`, and both offer
 `/<channel>/index.m3u8`. The output is block media with the 13-byte prefix
 removed. Outpace would use its own output path instead.
 
-## What still needs a live session
+## What still needs work
 
-1. The fields of a successful broker reply, and which request fields are
-   mandatory.
-2. Whether TCP-only clients receive usable peers. If not, the modified ENet
-   transport must be recovered first.
-3. One full exchange of connect, map, request and block, including MPEG-TS
-   alignment across block boundaries.
-4. The packet budget, retry timing and behavior after a missed block.
+1. A session with an ordinary viewer, and whether that needs the modified
+   ENet transport, KCP or a relay.
+2. Long playback: retry timing, behavior after a missed block, and clock
+   drift.
+3. What peers expect in return. The test client uploaded nothing and was
+   connected for less than a minute.
+4. The minimum registration fields, and keeping a registration alive with
+   `peer_status`.
 
 An engine adapter should feed contiguous MPEG-TS through `TsSource::next` and
 report skipped blocks through `TsSource::take_discontinuity`. Keep captures
