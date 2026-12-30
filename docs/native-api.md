@@ -405,6 +405,7 @@ An active stream status response has stable field names and numeric counters:
     "upstream_reconnects": 0,
     "stale_teardowns": 0,
     "skipped_evicted_gaps": 0,
+    "skipped_behind_live": 0,
     "signature_rejects": 0,
     "active_upstreams": 4
   },
@@ -768,7 +769,7 @@ compatibility position object omits `buffer_complete`, so its numeric zeros alon
 cannot distinguish unavailable from empty.
 
 `recovery` is null for providers without recovery observations. Observed live
-sources expose all five numeric fields from session creation, initially zero.
+sources expose all six numeric fields from session creation, initially zero.
 Counters last for one source session, survive upstream pool rebuilds, and reset
 for a new source. Teardown clears active coverage and `active_upstreams` while
 retained snapshots preserve historical counters.
@@ -782,6 +783,11 @@ retained snapshots preserve historical counters.
 - `skipped_evicted_gaps`: actual forward cursor jumps in reconnect resume or
   evicted-gap recovery, once per gap regardless of piece count. Initial prefetch
   and live-head catchup pruning do not count.
+- `skipped_behind_live`: forward cursor jumps made after media was sent, because the
+  cursor was further behind the live edge than the prefetch depth. Once per
+  interruption: jumps with no media sent in between count once, and not at all after
+  an evicted gap that already counted. Startup positioning, before any output, does
+  not count.
 - `signature_rejects`: assembled pieces whose source signature verification
   returns false. A retried piece can fail again. Malformed blocks, trailer split
   failures, invalid keys, stale/future pieces and duplicates do not count.

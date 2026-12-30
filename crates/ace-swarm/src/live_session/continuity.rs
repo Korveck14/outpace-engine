@@ -236,6 +236,7 @@ impl Continuity {
                 request_floor: Arc::new(AtomicU64::new(start)),
                 prefetch,
                 emitted: 0,
+                skip_reported_at: 0,
                 refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
@@ -299,6 +300,7 @@ impl Continuity {
                 resume - 1, addr = policy.log_endpoint(addr)
             );
             self.recovery_event(RecoveryEvent::SkippedEvictedGap);
+            self.skip_reported_at = self.emitted;
             self.note_discontinuity_for_stats();
             self.reasm.skip_to(resume);
             self.invalidate_stats();
@@ -786,6 +788,7 @@ impl Continuity {
 
     pub(super) fn skip_evicted_gap_to(&mut self, floor: u64, now: EffectiveInstant) {
         self.recovery_event(RecoveryEvent::SkippedEvictedGap);
+        self.skip_reported_at = self.emitted;
         // Workers may still hold queued whole-piece requests below the new cursor; stop
         // their remaining chunks, as a live-head skip does.
         self.request_floor.fetch_max(floor, Ordering::Relaxed);
@@ -819,6 +822,10 @@ impl Continuity {
             return None;
         }
         let target = self.head.saturating_sub(self.prefetch);
+        if self.emitted > self.skip_reported_at {
+            self.recovery_event(RecoveryEvent::SkippedBehindLive);
+            self.skip_reported_at = self.emitted;
+        }
         self.note_discontinuity_for_stats();
         self.reasm.skip_to(target);
         self.invalidate_stats();

@@ -239,6 +239,7 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
             RecoveryEvent::UpstreamReconnect => &mut measured.recovery.upstream_reconnects,
             RecoveryEvent::StaleTeardown => &mut measured.recovery.stale_teardowns,
             RecoveryEvent::SkippedEvictedGap => &mut measured.recovery.skipped_evicted_gaps,
+            RecoveryEvent::SkippedBehindLive => &mut measured.recovery.skipped_behind_live,
             RecoveryEvent::SignatureReject => &mut measured.recovery.signature_rejects,
         };
         *counter = counter.saturating_add(1);
@@ -470,6 +471,7 @@ mod tests {
             RecoveryEvent::UpstreamReconnect,
             RecoveryEvent::StaleTeardown,
             RecoveryEvent::SkippedEvictedGap,
+            RecoveryEvent::SkippedBehindLive,
             RecoveryEvent::SignatureReject,
         ] {
             metrics.recovery_event(event);
@@ -485,6 +487,7 @@ mod tests {
                 upstream_reconnects: 1,
                 stale_teardowns: 1,
                 skipped_evicted_gaps: 1,
+                skipped_behind_live: 1,
                 signature_rejects: 1,
                 active_upstreams: 0,
             })
@@ -515,6 +518,7 @@ mod tests {
                 upstream_reconnects: 1,
                 stale_teardowns: 1,
                 skipped_evicted_gaps: 1,
+                skipped_behind_live: 1,
                 signature_rejects: 1,
                 active_upstreams: 0,
             })

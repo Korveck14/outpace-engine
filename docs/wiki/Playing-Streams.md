@@ -105,7 +105,8 @@ A status response looks like this:
   "uploaded": 1048576,
   "peers_served": 2,
   "recovery": {"upstream_reconnects": 0, "stale_teardowns": 0,
-               "skipped_evicted_gaps": 0, "signature_rejects": 0, "active_upstreams": 4},
+               "skipped_evicted_gaps": 0, "skipped_behind_live": 0,
+               "signature_rejects": 0, "active_upstreams": 4},
   "lag": {"head": 1206, "request_head": 1208, "cursor": 1203,
           "head_pieces": 3, "request_pieces": 5, "head_ms": 4500},
   "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]},
@@ -129,7 +130,7 @@ A status response looks like this:
 | `buffer_ms` | Estimated media duration in the server's startup reservoir during collection and draining, then at the reassembler cursor. It can correctly be zero during healthy playback. |
 | `cushion` | Separate server observations for the startup reservoir, ready pieces, and the HLS playlist window. Each branch is `null` if unavailable. Attempt and retirement records without a session report `cushion: null`. `ts_ring` currently returns `null` and is reserved for shared TS metrics. Available from v1.7.0. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
-| `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
+| `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. `skipped_behind_live` counts the jumps forward made after falling behind the live edge, from v1.8.0. |
 | `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` estimates the duration of `head_pieces`. From v1.7.0, it can reuse a measurement for up to 30 seconds when the reassembler drains. It returns `null` when no eligible measurement exists, including after a discontinuity until a fresh one is available. `lag` is `null` until the stream has a live position. From v1.5.0. |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
 | `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `resolver` (an [open resolver](Resolvers) you configured), `bundle` (a [bundle](Resolvers#bundles) you imported or listed), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is only in replies from a running session, where it is present from the start, also while the stream is still connecting or buffering. It is absent from the short record replies: while the stream resolves, while the start is still connecting before a session exists, after a failed start, and after the stream has [ended](#after-a-stream-ends). From v1.5.0. |
@@ -538,6 +539,9 @@ was made with. A player that started before
 getting the segments its playlist lists, even after a long pause. Use the URLs as the
 playlist gives them. A segment URL without the parameter still works: it uses the size the VOD was
 opened with, or the current one if the VOD was opened again since.
+
+When `OUTPACE_ACE_PEERS` has a valid entry, a VOD uses only those peers and never searches for others.
+In [private mode](Private-Peer-Mode) it uses the whole allowlist instead.
 
 For a VOD using automatic peer discovery, Outpace reuses discovered peers across range reads.
 If they cannot supply a piece during playback or a seek, Outpace looks for peers once more and
