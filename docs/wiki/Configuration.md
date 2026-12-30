@@ -70,6 +70,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_ENABLE_SEEDING`<br>`peer.seeding.enabled` | `true` | Upload to peers you connect to. |
 | `OUTPACE_ENABLE_PORT_MAPPING`<br>`peer.port_mapping.enabled` | `false` | Ask your router (UPnP/NAT-PMP) to open the peer port. |
 | `OUTPACE_ENABLE_CAST`<br>`cast.enabled` | `false` | Add `/cast/*` routes on `OUTPACE_BIND` that discover LAN renderers on request and start or stop playback on them. |
+| `OUTPACE_ENABLE_TVBUS`<br>`tvbus.enabled` | `false` | (edge) Contact the brokers and peers of the [TVBus](TVBus) channels you play. Opens no listener. |
 | `OUTPACE_ALLOWED_HOSTS`<br>`http.allowed_hosts` | unset | Extra `Host` names the HTTP API answers. Other public DNS names get `403`. See [Allowed host names](#allowed-host-names). |
 | `OUTPACE_MEDIA_CORS_ORIGINS`<br>`http.media_cors_origins` | unset (off) | Lets pages from the listed origins read media (HLS, TS, VOD) cross-origin. Never JSON or control routes. See [Media CORS for direct video](#media-cors-for-direct-video). |
 | `OUTPACE_DATA_DIR`<br>`engine.data_dir` | platform data dir + `outpace` | Node identity, broadcast signing keys and the key-name seed. |
@@ -324,6 +325,12 @@ Off by default. See [Timeshift](Timeshift).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ENABLE_CAST`<br>`cast.enabled` | `false` | boolean | 1.2.0 | `1` or `true` adds the `/cast/*` routes for DLNA/UPnP media renderers. Discovery runs only when `GET /cast/targets` is called, and its result is cached for 60 seconds. `OUTPACE_BIND` must be reachable from the renderer. See [Casting](Casting). |
+
+## TVBus
+
+| Setting | Default | Accepted values | Avail. | Notes |
+| --- | --- | --- | --- | --- |
+| `OUTPACE_ENABLE_TVBUS`<br>`tvbus.enabled` | `false` | boolean | edge | Experimental. Play public TVBus channels at `/streams/tvbus/<id>`. Outpace then contacts the brokers and peers of the channels you play. Fails startup in private peer mode. See [TVBus](TVBus). |
 
 ## Broadcasting and ingest
 

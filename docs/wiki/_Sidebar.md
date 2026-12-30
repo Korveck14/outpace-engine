@@ -20,6 +20,7 @@
 - [HLS Output](HLS-Output)
 - [Timeshift](Timeshift)
 - [Managed HLS Origins](Managed-HLS-Origins)
+- [TVBus](TVBus)
 
 **Integrations**
 

@@ -45,8 +45,9 @@ HTTP as MPEG-TS or HLS. Anything that can open a URL can then play it: VLC, mpv,
 Dispatcharr, or an app built for the official AceStream engine.
 
 It runs as a self-hosted server (`outpace serve`) or as a one-shot command (`outpace play`), on
-Linux, macOS, Windows or in Docker. Ace Stream is the peer-to-peer network it supports today;
-the engine is built around pluggable provider networks, so it can grow beyond that protocol.
+Linux, macOS, Windows or in Docker. Ace Stream is the main peer-to-peer network it supports.
+The engine is built around pluggable provider networks, and experimental
+[TVBus](docs/wiki/TVBus.md) support is off by default.
 
 Outpace is an independent project. It isn't affiliated with or endorsed by Ace Stream, and it
 uses Ace Stream names only to describe protocol compatibility.

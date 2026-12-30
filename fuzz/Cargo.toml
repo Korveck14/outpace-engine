@@ -43,3 +43,10 @@ path = "fuzz_targets/media_resync.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tvbus_messages"
+path = "fuzz_targets/tvbus_messages.rs"
+test = false
+doc = false
+bench = false

@@ -28,6 +28,7 @@ ace-wire = { path = "../ace-wire" }
 ace-media = { path = "../ace-media" }
 ace-swarm = { path = "../ace-swarm" }
 ace-resolve = { path = "../ace-resolve" }
+tvbus = { path = "../tvbus" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 async-trait = "0.1"
@@ -100,6 +101,7 @@ ace-resolve = { path = "../ace-resolve", features = ["test-support"] }
 ace-swarm = { path = "../ace-swarm", features = ["test-support"] }
 ace-peer = { path = "../ace-peer" }
 ace-tracker = { path = "../ace-tracker" }
+tvbus = { path = "../tvbus", features = ["test-support"] }
 # `ServiceExt::oneshot` drives the router in tests.
 tower = { version = "0.5", features = ["util"] }
 
