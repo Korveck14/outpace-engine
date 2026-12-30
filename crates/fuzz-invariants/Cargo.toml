@@ -11,4 +11,4 @@ publish = false
 [dependencies]
 acestream-wire = { path = "../acestream-wire" }
 media = { path = "../media" }
-tvbus = { path = "../tvbus" }
+tvbus = { path = "../tvbus", features = ["test-support"] }

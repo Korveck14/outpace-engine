@@ -50,3 +50,10 @@ path = "fuzz_targets/tvbus_messages.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tvbus_datagrams"
+path = "fuzz_targets/tvbus_datagrams.rs"
+test = false
+doc = false
+bench = false

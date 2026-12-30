@@ -78,6 +78,13 @@ pub fn tvbus_messages(data: &[u8]) {
                 let blocks = map.blocks().count();
                 assert!(blocks == (len - 34) * 4 && blocks <= wire::MAX_WINDOW);
             }
+            // A few bytes must not ask for more blocks than they have bits.
+            Ok(Message::BlocksWanted(wanted)) => {
+                let blocks: Vec<_> = wanted.blocks().collect();
+                assert!(blocks.len() <= ((len - 12) * 8).min(wire::MAX_WINDOW));
+                assert!(blocks.is_sorted());
+            }
+            Ok(Message::StreamHeader { body, .. }) => assert_eq!(body.len(), len - 4),
             _ => {}
         }
         let mut scrambled = message.to_vec();
@@ -88,6 +95,14 @@ pub fn tvbus_messages(data: &[u8]) {
     }
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = text.parse::<tvbus::Address>();
+    }
+}
+
+/// The TVBus datagram transports, with one connection established. The function itself holds
+/// the invariants, because the state machines are private to the crate.
+pub fn tvbus_datagrams(data: &[u8]) {
+    if data.len() <= MAX_INPUT {
+        tvbus::testing::feed_datagrams(data);
     }
 }
 
