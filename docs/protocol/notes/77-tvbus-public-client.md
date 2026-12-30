@@ -16,7 +16,7 @@ from the official SDKs. Statements about Android refer to 651 unless noted.
 
 | Level | What it covers |
 | --- | --- |
-| **Live** | The broker request and both reply types, and one TCP playback session made with an independent client. See [Live session](#live-session) |
+| **Live** | The broker request and both reply types, and TCP playback sessions made with an independent client. See [Live session](#live-session) |
 | **Executed** | Peer message layouts, both ciphers, availability maps, block receive and fragment sizing. The original functions ran offline with synthetic state |
 | **Static** | Everything else, read from the player code |
 
@@ -57,6 +57,28 @@ one sent a peer list and closed. The rest timed out. No session with an
 ordinary viewer has been made. The test client was behind a VPN without
 inbound connections, so this is one sample, not a general rate. A TCP-only
 client may depend on cache nodes.
+
+### Ten-minute run
+
+A third run on the same day lasted ten minutes, again behind the VPN. It
+registered once, never sent `peer_status`, uploaded nothing and advertised an
+empty map every five seconds.
+
+| Measured | Result |
+| --- | --- |
+| Media | 1,258 consecutive blocks (149 MB), none missing, no sync or continuity errors |
+| Block latency | Median 0.36 s, 99th percentile 0.92 s, maximum 1.14 s. No block was requested twice |
+| Position | The newest completed block stayed 104 to 106 blocks into the 112-block window at three sampled times |
+| Peers | 37 candidates: 3 accepted, all cache nodes, 1 closed without accepting, and the rest timed out |
+
+The two peers with role flag `20` supplied 96% of the blocks. One stayed
+connected throughout. The other closed once after 326 seconds and accepted a
+reconnection 15 seconds later. The peer with role flag `40` closed every
+connection after about 31 seconds, whether or not blocks had been requested
+recently. The reason is unknown. A client should keep several peers and
+reconnect.
+
+The run had no missed block, so recovery from one is still untested.
 
 ## Conventions
 
@@ -537,10 +559,10 @@ removed. Outpace would use its own output path instead.
 
 1. A session with an ordinary viewer, and whether that needs the modified
    ENet transport, KCP or a relay.
-2. Long playback: retry timing, behavior after a missed block, and clock
-   drift.
-3. What peers expect in return. The test client uploaded nothing and was
-   connected for less than a minute.
+2. Retry timing and recovery after a missed block, and sessions longer than
+   ten minutes.
+3. Why role `40` peers close after about 31 seconds, and whether other peers
+   limit a client that never uploads.
 4. The minimum registration fields, and keeping a registration alive with
    `peer_status`.
 
