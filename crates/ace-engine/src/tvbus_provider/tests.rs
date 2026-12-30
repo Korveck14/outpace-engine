@@ -1,0 +1,233 @@
+use super::*;
+use crate::config::StartupBufferConfig;
+use crate::manager::StreamManager;
+use crate::provider::ProviderRegistry;
+use serde_json::json;
+use tvbus::testing::{fake, Fake, Script, FIRST};
+
+/// The synthetic address of protocol note 77: channel 11 at a reserved host name.
+const ID: &str = "12R813tVL89596Gs7ZZzu69PJGfA1ayFy9S9nbRBXKtr5iJpZGo";
+
+/// A block of 7 packets, each naming its block.
+fn packets(id: u32) -> Vec<u8> {
+    let mut packet = [0xff; 188];
+    packet[..4].copy_from_slice(&[0x47, 0x01, 0x00, 0x10]);
+    packet[4..8].copy_from_slice(&id.to_be_bytes());
+    packet.repeat(7)
+}
+
+/// The same byte stream, cut 10 bytes away from the packet boundaries.
+fn shifted_packets(id: u32) -> Vec<u8> {
+    let mut media = packets(id)[10..].to_vec();
+    media.extend(&packets(id + 1)[..10]);
+    media
+}
+
+fn channel(scripts: Vec<Script>, media: fn(u32) -> Vec<u8>) -> Arc<Fake> {
+    let mut fake = fake(scripts);
+    let inner = Arc::get_mut(&mut fake).unwrap();
+    inner.channel = 11;
+    inner.media = media;
+    fake
+}
+
+fn provider(fake: Arc<Fake>) -> TvbusProvider {
+    let policy = SessionPolicy {
+        startup_buffer: StartupBufferConfig {
+            target_ms: 0,
+            ..StartupBufferConfig::default()
+        },
+        ..SessionPolicy::default()
+    };
+    TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1)
+}
+
+fn first_id(chunk: &[u8]) -> u32 {
+    u32::from_be_bytes(chunk[4..8].try_into().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn plays_a_channel_and_reports_statistics() {
+    let fake = channel(vec![Script::default()], packets);
+    let mut source = provider(fake.clone()).open(ID).await.unwrap();
+    let mut last = None;
+    for _ in 0..100 {
+        let chunk = source.next().await.unwrap();
+        assert!(is_aligned(&chunk) && !source.take_discontinuity());
+        let id = first_id(&chunk);
+        assert!(last.is_none_or(|last| id == last + 1));
+        last = Some(id);
+    }
+    let stats = source.stats_handle().unwrap().snapshot();
+    assert_eq!((stats.peers, stats.uploaded), (1, 0));
+    assert!(stats.downloaded >= 100 * 7 * 188);
+    source.shutdown().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fake.live.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn realigns_blocks_that_split_packets() {
+    let fake = channel(vec![Script::default()], shifted_packets);
+    let mut source = provider(fake).open(ID).await.unwrap();
+    let mut output = Vec::new();
+    for _ in 0..20 {
+        let chunk = source.next().await.unwrap();
+        assert!(is_aligned(&chunk) && !source.take_discontinuity());
+        output.extend_from_slice(&chunk);
+    }
+    // Seven packets of each block, with none lost where blocks meet.
+    let ids: Vec<_> = output.chunks(188).map(first_id).collect();
+    let whole = &ids[6..ids.len() - 7];
+    assert!(whole
+        .as_chunks::<7>()
+        .0
+        .iter()
+        .all(|block| *block == [block[0]; 7]));
+}
+
+#[test]
+fn marks_lost_packets_where_the_loss_is() {
+    let block = |media: Vec<u8>| tvbus::Block {
+        media: media.into(),
+        discontinuity: false,
+    };
+    // Each packet is numbered, so that the output names what was kept.
+    let numbered = |ids: std::ops::Range<u32>| -> Vec<u8> {
+        ids.flat_map(|id| packets(id)[..188].to_vec()).collect()
+    };
+    let run = |blocks: Vec<Vec<u8>>| {
+        let (mut realigner, mut ready) = (Realigner::default(), VecDeque::new());
+        for media in blocks {
+            realigner.push(block(media), &mut ready);
+        }
+        ready
+            .into_iter()
+            .map(|(media, lost)| (media.chunks(188).map(first_id).collect::<Vec<_>>(), lost))
+            .collect::<Vec<_>>()
+    };
+
+    // The first packet of a block is damaged, after aligned output.
+    let mut damaged = numbered(3..6);
+    damaged[0] = 0;
+    assert_eq!(
+        run(vec![numbered(0..3), damaged, numbered(6..8)]),
+        [(vec![0, 1, 2], false), (vec![4], true), (vec![5, 6], false)]
+    );
+
+    // Bytes are missing in the middle of a block: only what follows them is marked. The cut
+    // packet, 3, is kept and takes the start of packet 4 with it.
+    let mut cut = numbered(0..7);
+    cut.drain(3 * 188 + 10..3 * 188 + 50);
+    assert_eq!(run(vec![cut]), [(vec![0, 1, 2, 3], false), (vec![5], true)]);
+
+    // Packets split between blocks lose nothing.
+    let whole = numbered(3..9);
+    let split = run(vec![
+        numbered(0..3),
+        whole[..500].to_vec(),
+        whole[500..].to_vec(),
+    ]);
+    assert!(split.iter().all(|(_, lost)| !lost), "{split:?}");
+    let ids: Vec<_> = split.into_iter().flat_map(|(ids, _)| ids).collect();
+    assert_eq!(ids, (0..8).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn marks_media_that_no_peer_could_supply() {
+    let script = Script {
+        lacks: vec![FIRST + 100],
+        ..Script::default()
+    };
+    let mut source = provider(channel(vec![script], packets))
+        .open(ID)
+        .await
+        .unwrap();
+    let mut gaps = Vec::new();
+    for _ in 0..60 {
+        let chunk = source.next().await.unwrap();
+        if source.take_discontinuity() {
+            gaps.push(first_id(&chunk));
+        }
+    }
+    assert_eq!(gaps, [FIRST + 101]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_are_classified_without_identifying_the_channel() {
+    let refuse = |code: &str| {
+        let fake = channel(vec![], packets);
+        *fake.replies.lock().unwrap() = vec![json!({"result_code": code})];
+        provider(fake)
+    };
+    let error = |provider: TvbusProvider, id: &'static str| async move {
+        let error = provider.open(id).await.err().unwrap();
+        assert!(!error.to_string().contains("example"), "{error}");
+        error
+    };
+    assert!(matches!(
+        error(refuse("-104"), ID).await,
+        ProviderError::NoPeers(_)
+    ));
+    assert!(matches!(
+        error(refuse("-210"), ID).await,
+        ProviderError::Backend(_)
+    ));
+    // Registered, but no peer: fails at the start deadline instead of playing nothing.
+    let empty = provider(channel(vec![], packets));
+    assert!(matches!(error(empty, ID).await, ProviderError::NoPeers(_)));
+    let not_ts = Script {
+        media_type: 2,
+        ..Script::default()
+    };
+    let not_ts = provider(channel(vec![not_ts], packets));
+    assert!(matches!(
+        error(not_ts, ID).await,
+        ProviderError::Unresolvable(_)
+    ));
+    // Declared as MPEG-TS, but without a packet: fails at the start deadline too.
+    let zeros = provider(channel(vec![Script::default()], |_| vec![0; 7 * 188]));
+    assert!(matches!(
+        error(zeros, ID).await,
+        ProviderError::Unresolvable(_)
+    ));
+    for id in ["", "nonsense", "sop://broker.example:80/11"] {
+        let provider = provider(channel(vec![], packets));
+        assert!(matches!(
+            provider.check_openable(id),
+            Err(ProviderError::Unresolvable(_))
+        ));
+        assert!(matches!(
+            error(provider, id).await,
+            ProviderError::Unresolvable(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_spellings_share_one_session() {
+    let fake = channel(vec![Script::default()], packets);
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider(fake.clone())));
+    let manager = StreamManager::with_config(registry, 256, Default::default());
+    let _first = manager.get_or_start("tvbus", ID).await.unwrap();
+    let _second = manager
+        .get_or_start("tvbus", &format!("TVBUS://{ID}"))
+        .await
+        .unwrap();
+    assert_eq!(fake.posts.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn the_engine_transport_refuses_private_brokers_and_peers() {
+    let request = HttpRequest {
+        url: "http://127.0.0.1:9/v1/new_peer".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    let error = EngineTransport.post(request).await.unwrap_err();
+    assert!(!error.to_string().contains("127.0.0.1"));
+    let peer = "127.0.0.1:9".parse().unwrap();
+    let error = EngineTransport.dial(peer).await.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}

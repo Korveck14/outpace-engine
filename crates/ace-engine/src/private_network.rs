@@ -56,6 +56,10 @@ pub fn validate_private_config(
         if config.relay.is_some() {
             return Err(PrivateConfigError("private_mode_conflict_resolver_relay"));
         }
+        // TVBus contacts its brokers and whatever peers they name.
+        if config.enable_tvbus {
+            return Err(PrivateConfigError("private_mode_conflict_tvbus"));
+        }
         if bootstrap
             .iter()
             .any(|peer| !config.peer_policy.permits(*peer))
@@ -128,6 +132,12 @@ mod tests {
             assert!(normalize_private_env(&mut config, inbound, mapping, trackers).is_err());
         }
         normalize_private_env(&mut config, Some(false), Some(false), false).unwrap();
+        config.enable_tvbus = true;
+        assert_eq!(
+            validate_private_config(&config, &[]).unwrap_err().0,
+            "private_mode_conflict_tvbus"
+        );
+        config.enable_tvbus = false;
         config.enable_inbound = true;
         assert!(validate_private_config(&config, &[]).is_err());
         let public = Config::default();

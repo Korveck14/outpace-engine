@@ -539,6 +539,8 @@ config_with_root_redaction! {
     /// Serve the `/cast/*` DLNA/UPnP renderer routes on the HTTP bind. Off by default.
     /// Discovery runs only on request; playing needs a LAN-reachable `bind`. `OUTPACE_ENABLE_CAST`.
     pub enable_cast: bool,
+    /// Play public TVBus channels (`/streams/tvbus/...`). Off by default.
+    pub enable_tvbus: bool,
     /// Allow the outpace raw-transport-hash BEP-9 content-id fallback. Defaults off.
     pub bep9_content_id_fallback: bool,
     /// Last-known-good live descriptors kept under `<data_dir>/descriptors` and used only when
@@ -669,6 +671,7 @@ impl Default for Config {
             managed_hls: false,
             hls_as_ts: false,
             enable_cast: false,
+            enable_tvbus: false,
             metrics: false,
             bep9_content_id_fallback: false,
             descriptor_fallback_entries: DEFAULT_DESCRIPTOR_FALLBACK_ENTRIES,
@@ -1008,6 +1011,7 @@ mod tests {
         assert!(!c.hls_as_ts, "HLS-as-TS output must remain opt-in");
         assert!(!c.metrics, "the metrics endpoint must remain opt-in");
         assert!(!c.enable_cast, "casting must remain opt-in");
+        assert!(!c.enable_tvbus, "TVBus must remain opt-in");
         assert!(
             !c.enable_port_mapping,
             "port mapping must default OFF so merging has zero effect on default operation"

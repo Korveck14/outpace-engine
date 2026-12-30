@@ -150,7 +150,9 @@ async fn plays_a_live_channel() {
         .map(|path| io::BufWriter::new(std::fs::File::create(path).unwrap()));
 
     let began = Instant::now();
-    let mut stream = tvbus::open(&address, Arc::new(Direct)).await.unwrap();
+    let mut stream = tvbus::open(&address, Arc::new(Direct), Duration::from_secs(15))
+        .await
+        .unwrap();
     let registered = began.elapsed();
     let stats = stream.stats();
     let (mut check, mut blocks, mut gaps) = (TsCheck::default(), 0u64, 0u64);

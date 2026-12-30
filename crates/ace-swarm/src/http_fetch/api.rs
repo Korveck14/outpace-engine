@@ -68,34 +68,14 @@ async fn exchange(
     let policy = FetchPolicy {
         allow_non_global: true,
     };
-    let mut builder = guarded_client_builder()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .pool_max_idle_per_host(0)
-        .connect_timeout(request.connect_timeout)
-        .http1_only()
-        .http1_max_headers(MAX_SOURCE_HEADERS);
-    let proxy = (!request.loopback_only)
-        .then(crate::proxy::active)
-        .flatten();
-    builder = match proxy {
-        // The proxy resolves the name (`socks5h`); nothing is looked up locally.
-        Some(proxy) => builder.proxy(proxy.reqwest_proxy().ok_or(FetchError::ClientBuildFailed)?),
-        None => {
-            let (_cancel, never) = watch::channel(false);
-            let addr = resolve_addr(host, port, policy, never).await?;
-            if request.loopback_only && !addr.ip().is_loopback() {
-                return Err(FetchError::AddressBlocked);
-            }
-            builder
-                .no_proxy()
-                .dns_resolver(Arc::new(NoFallbackDns))
-                .resolve(host, addr)
-        }
-    };
-    let client = builder.build().map_err(|_| FetchError::ClientBuildFailed)?;
+    let client = pinned_client(
+        host,
+        port,
+        policy,
+        request.connect_timeout,
+        request.loopback_only,
+    )
+    .await?;
     let mut headers = HeaderMap::new();
     headers.insert(header::USER_AGENT, crate::user_agent::header());
     headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
@@ -165,27 +145,7 @@ async fn exchange(
             body: Vec::new(),
         });
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > request.max_body as u64)
-    {
-        return Err(FetchError::BodyTooLarge);
-    }
-    let mut response = response;
-    let mut body = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout_at(deadline, response.chunk())
-            .await
-            .map_err(|_| FetchError::BodyTimeout)?
-            .map_err(|_| FetchError::BodyFailed)?;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        if body.len() + chunk.len() > request.max_body {
-            return Err(FetchError::BodyTooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_body(response, request.max_body, deadline).await?;
     Ok(ApiResponse {
         status,
         etag,
@@ -193,6 +153,118 @@ async fn exchange(
         retry_after,
         body,
     })
+}
+
+/// One client for one attempt: through the active proxy, or pinned to one checked address.
+async fn pinned_client(
+    host: &str,
+    port: u16,
+    policy: FetchPolicy,
+    connect_timeout: Duration,
+    loopback_only: bool,
+) -> Result<reqwest::Client, FetchError> {
+    let builder = guarded_client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(connect_timeout)
+        .http1_only()
+        .http1_max_headers(MAX_SOURCE_HEADERS);
+    let proxy = (!loopback_only).then(crate::proxy::active).flatten();
+    let builder = match proxy {
+        // The proxy resolves the name (`socks5h`); nothing is looked up locally.
+        Some(proxy) => builder.proxy(proxy.reqwest_proxy().ok_or(FetchError::ClientBuildFailed)?),
+        None => {
+            let (_cancel, never) = watch::channel(false);
+            let addr = resolve_addr(host, port, policy, never).await?;
+            if loopback_only && !addr.ip().is_loopback() {
+                return Err(FetchError::AddressBlocked);
+            }
+            builder
+                .no_proxy()
+                .dns_resolver(Arc::new(NoFallbackDns))
+                .resolve(host, addr)
+        }
+    };
+    builder.build().map_err(|_| FetchError::ClientBuildFailed)
+}
+
+async fn read_body(
+    mut response: reqwest::Response,
+    max_body: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, FetchError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_body as u64)
+    {
+        return Err(FetchError::BodyTooLarge);
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| FetchError::BodyTimeout)?
+            .map_err(|_| FetchError::BodyFailed)?;
+        let Some(chunk) = chunk else {
+            return Ok(body);
+        };
+        if body.len() + chunk.len() > max_body {
+            return Err(FetchError::BodyTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+}
+
+/// One `POST` to a service named by untrusted input, such as another network's broker.
+pub struct PostRequest<'a> {
+    pub url: &'a FetchUrl,
+    /// Whether loopback and private targets are allowed.
+    pub policy: FetchPolicy,
+    /// Sent exactly as given; nothing else is added beyond what HTTP needs.
+    pub headers: &'a [(&'static str, String)],
+    pub body: Vec<u8>,
+    /// The largest reply body read; a longer one fails with [`FetchError::BodyTooLarge`].
+    pub max_body: usize,
+    pub connect_timeout: Duration,
+    /// The whole exchange, from DNS to the last body byte.
+    pub deadline: Duration,
+}
+
+/// Send one `POST` with this module's guards. The reply's status and raw body are returned
+/// without content decoding, and non-success statuses are replies, not errors.
+pub async fn post(request: PostRequest<'_>) -> Result<(u16, Vec<u8>), FetchError> {
+    let deadline = tokio::time::Instant::now() + request.deadline;
+    let exchange = async {
+        let url = &request.url.0;
+        let host = normalized_host(url)?;
+        let port = url.port_or_known_default().ok_or(FetchError::NoPort)?;
+        let client =
+            pinned_client(host, port, request.policy, request.connect_timeout, false).await?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in request.headers {
+            let name = header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| FetchError::InvalidSourceConfig)?;
+            let value =
+                HeaderValue::from_str(value).map_err(|_| FetchError::InvalidSourceConfig)?;
+            headers.insert(name, value);
+        }
+        let response = client
+            .post(url.clone())
+            .headers(headers)
+            .body(request.body)
+            .send()
+            .await
+            .map_err(classify_open_error)?;
+        let status = response.status().as_u16();
+        let body = read_body(response, request.max_body, deadline).await?;
+        Ok((status, body))
+    };
+    tokio::time::timeout_at(deadline, exchange)
+        .await
+        .unwrap_or(Err(FetchError::BodyTimeout))
 }
 
 #[cfg(test)]
@@ -218,6 +290,65 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    fn post_to<'a>(url: &'a FetchUrl, headers: &'a [(&'static str, String)]) -> PostRequest<'a> {
+        PostRequest {
+            url,
+            policy: FetchPolicy {
+                allow_non_global: true,
+            },
+            headers,
+            body: b"synthetic".to_vec(),
+            max_body: 8,
+            connect_timeout: Duration::from_secs(5),
+            deadline: Duration::from_secs(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_sends_headers_and_body_and_returns_the_raw_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"synthetic") {
+                assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            }
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 4\r\n\r\n\x01\x02\x03\x04";
+            stream.write_all(reply).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let policy = FetchPolicy {
+            allow_non_global: true,
+        };
+        let url = FetchUrl::parse_source(&format!("http://{address}/v1/x"), policy).unwrap();
+        let headers = [("X-Synthetic", "yes".to_owned())];
+        let reply = post(post_to(&url, &headers)).await.unwrap();
+        assert_eq!(reply, (200, vec![1, 2, 3, 4]));
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /v1/x HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("x-synthetic: yes\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn post_bounds_the_reply_refuses_redirects_and_checks_addresses() {
+        let url = serve_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n123456789").await;
+        assert_eq!(
+            post(post_to(&url, &[])).await.unwrap_err(),
+            FetchError::BodyTooLarge
+        );
+        let url = serve_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(post(post_to(&url, &[])).await.unwrap().0, 302);
+        let request = PostRequest {
+            policy: FetchPolicy::default(),
+            ..post_to(&url, &[])
+        };
+        assert_eq!(post(request).await.unwrap_err(), FetchError::AddressBlocked);
     }
 
     async fn get(url: &FetchUrl) -> Result<ApiResponse, FetchError> {

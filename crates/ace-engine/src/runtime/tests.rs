@@ -426,6 +426,21 @@ fn enable_cast_env_defaults_off_and_parses_strictly() {
 }
 
 #[test]
+fn enable_tvbus_env_defaults_off_and_conflicts_with_private_mode() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let name = "OUTPACE_ENABLE_TVBUS";
+    let _restore = EnvRestore::clear(&[name, "OUTPACE_PRIVATE_PEERS"]);
+    assert!(!config_from_env().unwrap().enable_tvbus);
+    std::env::set_var(name, "yes");
+    assert!(config_from_env().unwrap_err().to_string().contains(name));
+    std::env::set_var(name, "1");
+    assert!(config_from_env().unwrap().enable_tvbus);
+    std::env::set_var("OUTPACE_PRIVATE_PEERS", "192.0.2.1:8621");
+    let error = config_from_env().unwrap_err().to_string();
+    assert!(error.contains("private_mode_conflict_tvbus"), "{error}");
+}
+
+#[test]
 fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
     let _guard = ENV_LOCK.lock().unwrap();
     let name = "OUTPACE_ALLOWED_HOSTS";

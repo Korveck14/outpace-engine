@@ -34,9 +34,10 @@ const BACKLOG_RECHECK: Duration = Duration::from_millis(250);
 /// read yet; this matches that channel's capacity.
 const READY_DRAIN_LIMIT: usize = 256;
 
-/// Longest step between two PCRs that still counts as queued media. MPEG-TS sends one at least
-/// every 100 ms, so a longer step is a clock that jumped without the discontinuity indicator.
-const MAX_PCR_STEP: Duration = Duration::from_secs(1);
+/// Longest step between two PCRs that still counts as queued media; a longer one is a clock that
+/// jumped without the discontinuity indicator. MPEG-TS asks for a PCR every 100 ms, but a live
+/// TVBus channel was seen to send one every 2 s, and its media has to count.
+const MAX_PCR_STEP: Duration = Duration::from_secs(5);
 
 /// Whether a live source reports that everything but its head piece, at most, has been
 /// delivered to the source channel. This reads the delivery cursor, not the reassembler
@@ -1143,6 +1144,20 @@ mod tests {
         ]);
         let mut buffered = StartupBufferedSource::new(source, config(1_000, 4096, 10_000), None);
         assert_eq!(buffered.next().await.unwrap()[20], b'b');
+    }
+
+    #[test]
+    fn sparse_pcrs_count_as_buffered_media() {
+        let mut reservoir = StartupReservoir::new(config(6_000, 4096, 10_000), None);
+        for step in 0..3 {
+            let pcr = step * 2 * 90_000;
+            assert_eq!(reservoir.push(packet(PID, Some(pcr), false, b'a')), None);
+            assert_eq!(reservoir.duration(), Duration::from_secs(step * 2));
+        }
+        assert_eq!(
+            reservoir.push(packet(PID, Some(6 * 90_000), false, b'a')),
+            Some(ReleaseReason::TargetDuration)
+        );
     }
 
     #[test]

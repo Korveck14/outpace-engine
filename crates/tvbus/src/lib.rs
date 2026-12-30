@@ -15,6 +15,8 @@ pub mod broker;
 pub mod client;
 mod crypto;
 mod peer;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod wire;
 
 pub use address::{Address, AddressError};
