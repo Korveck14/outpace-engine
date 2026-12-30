@@ -75,7 +75,7 @@ outpace play --vod acestream://0123456789abcdef0123456789abcdef01234567 > movie.
 | Flag | Meaning |
 | --- | --- |
 | `--vod` | Treat the input as a VOD. Every piece is checked against its hash before it is written, and the command exits when the file is complete. A multi-file torrent needs `index=<n>` in the URI; see [Multi-file VOD](Playing-Streams#multi-file-vod). |
-| `--peer IP:PORT` | An extra IPv4 bootstrap peer. Repeat it for several. In [private mode](Private-Peer-Mode) it must be in the allowlist. |
+| `--peer IP:PORT` | An extra IPv4 bootstrap peer. Repeat it for several. With `--vod`, only these peers and those in `OUTPACE_ACE_PEERS` are used. In [private mode](Private-Peer-Mode) it must be in the allowlist, and `--vod` uses the whole allowlist. |
 
 ### Accepted inputs
 

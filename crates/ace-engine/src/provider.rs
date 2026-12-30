@@ -82,6 +82,8 @@ pub struct LiveRecoveryStats {
     pub upstream_reconnects: u64,
     pub stale_teardowns: u64,
     pub skipped_evicted_gaps: u64,
+    /// Skips forward because playback fell behind the live edge by more than its cushion.
+    pub skipped_behind_live: u64,
     pub signature_rejects: u64,
     pub active_upstreams: u32,
 }

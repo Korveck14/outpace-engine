@@ -314,6 +314,7 @@ summed for each provider network, and HTTP series use the route template (for ex
 | `outpace_session_upstream_reconnects{network}` | gauge | Upstream reconnects in active sessions. |
 | `outpace_session_stale_teardowns{network}` | gauge | Stale upstream teardowns in active sessions. |
 | `outpace_session_skipped_evicted_gaps{network}` | gauge | Evicted gaps skipped in active sessions. |
+| `outpace_session_skipped_behind_live{network}` | gauge | Jumps forward in active sessions that had fallen too far behind the live edge. From v1.8.0. |
 | `outpace_session_signature_rejects{network}` | gauge | Chunks rejected for bad signatures in active sessions. |
 | `outpace_http_requests_total{route,method,status}` | counter | HTTP requests that matched a route. Methods outside the standard set are reported as `other`. |
 | `outpace_http_response_header_seconds_total{route,method,status}` | counter | Total time until response headers were sent. |

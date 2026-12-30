@@ -1027,6 +1027,7 @@ fn measured_state(position: bool) -> AppState {
             upstream_reconnects: 2,
             stale_teardowns: 3,
             skipped_evicted_gaps: 4,
+            skipped_behind_live: 6,
             signature_rejects: 5,
             active_upstreams: 1,
         }),
@@ -1084,6 +1085,7 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
     assert_eq!(native["recovery"]["stale_teardowns"], 3);
     assert_eq!(native["recovery"]["skipped_evicted_gaps"], 4);
+    assert_eq!(native["recovery"]["skipped_behind_live"], 6);
     assert_eq!(native["recovery"]["signature_rejects"], 5);
     assert_eq!(native["recovery"]["active_upstreams"], 1);
     assert!(json["response"].get("recovery").is_none());
