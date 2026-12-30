@@ -128,6 +128,7 @@ impl Transport for EngineTransport {
             policy,
             headers: &request.headers,
             body: request.body,
+            direct_only: request.direct_only,
             max_body: MAX_REPLY,
             connect_timeout: Duration::from_secs(10),
             deadline: Duration::from_secs(15),

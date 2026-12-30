@@ -30,9 +30,12 @@ pub(crate) const MAX_MESSAGE: usize = 1300;
 const RECEIVE_BUFFER: usize = 4096;
 /// Datagrams handled before replies go out, so that acknowledgements share packets.
 const RECEIVE_BATCH: usize = 32;
-/// Received data nobody has read yet. Beyond this, data is not acknowledged and the peer
-/// sends it again.
-const MAX_UNREAD: usize = 256 * 1024;
+/// Received data of one connection, whether unread, out of order or incomplete. Beyond this,
+/// data is not acknowledged and the peer sends it again.
+const MAX_RECEIVED: usize = 256 * 1024;
+/// Data in order is still taken with less than this unread, or data that waits for a missing
+/// part could use all the room and keep that part out.
+const RECOVERY_ROOM: usize = 64 * 1024;
 
 /// Milliseconds since the host started.
 pub(crate) type Millis = u64;
@@ -78,14 +81,20 @@ impl Pipe {
         self.writer.take().into_iter().for_each(Waker::wake);
     }
 
-    pub fn has_room(&self) -> bool {
-        self.unread.len() < MAX_UNREAD
+    /// Whether to take data that arrived in order, with `held` bytes that cannot be read yet.
+    pub fn has_room(&self, held: usize) -> bool {
+        self.unread.len() + held < MAX_RECEIVED || self.unread.len() < RECOVERY_ROOM
     }
 
-    /// Whether to hold `len` more bytes that arrived out of order, besides `held`. The missing
-    /// data needs only [`Self::has_room`], so it can always get through.
+    /// Whether to hold `len` more bytes that arrived out of order, besides `held`.
     pub fn may_hold(&self, held: usize, len: usize) -> bool {
-        !self.released && self.unread.len() + held + len <= MAX_UNREAD
+        self.unread.len() + held + len <= MAX_RECEIVED
+    }
+
+    /// Nobody will read any more.
+    pub fn release(&mut self) {
+        self.released = true;
+        self.unread = BytesMut::new();
     }
 
     /// Append one received message. False if its length field disagrees with its size.
@@ -93,10 +102,8 @@ impl Pipe {
         if wire::message_len(message) != Ok(Some(message.len())) {
             return false;
         }
-        if !self.released {
-            self.unread.extend_from_slice(message);
-            self.reader.take().into_iter().for_each(Waker::wake);
-        }
+        self.unread.extend_from_slice(message);
+        self.reader.take().into_iter().for_each(Waker::wake);
         true
     }
 }
@@ -117,6 +124,9 @@ pub(crate) trait Protocol: Send + 'static {
     fn send(&mut self, now: Millis, slot: usize, message: &[u8]);
     /// Say goodbye once everything queued has arrived.
     fn close(&mut self, now: Millis, slot: usize);
+    /// Close, and drop all received data. What still arrives is acknowledged and ignored, so
+    /// that the peer can finish too.
+    fn release(&mut self, now: Millis, slot: usize);
     fn receive(&mut self, now: Millis, from: SocketAddrV4, datagram: &mut [u8]);
     /// Write the next datagram to send, if any is due.
     fn transmit(&mut self, now: Millis, out: &mut Vec<u8>) -> Option<SocketAddrV4>;
@@ -377,10 +387,7 @@ impl AsyncWrite for Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let mut protocol = self.shared.lock();
-        protocol.close(self.shared.now(), self.slot);
-        let pipe = protocol.pipe(self.slot);
-        pipe.released = true;
-        pipe.unread = BytesMut::new();
+        protocol.release(self.shared.now(), self.slot);
         drop(protocol);
         self.shared.changed.notify_one();
     }

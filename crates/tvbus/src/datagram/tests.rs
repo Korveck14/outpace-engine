@@ -183,7 +183,7 @@ fn delivers_everything_in_order_over_a_bad_network() {
             net.run(if loss == 0 { 4_000 } else { 40_000 });
             for (side, slot) in slots.into_iter().enumerate() {
                 assert_eq!(net.state(side, slot), State::Closed);
-                net.hosts[side].1.pipe(slot).released = true;
+                net.hosts[side].1.release(net.now, slot);
             }
             net.run(10);
             assert_eq!(net.connect(0, 1, None), slots[0], "the slot is free again");
@@ -315,6 +315,48 @@ fn data_out_of_order_is_bounded() {
         let unread = net.hosts[1].1.pipe(slot).unread.len();
         assert!(unread <= 256 * 1024 + 1300, "{unread}");
     }
+}
+
+/// Data in order on one ENet channel shares the limit with what waits on the other.
+#[test]
+fn enet_channels_share_one_limit() {
+    let mut host = Enet::new(1);
+    let mut out = Vec::new();
+    let mut caller = Enet::new(0);
+    let slot = caller.connect(0, address(1), None).unwrap();
+    for now in 0..20 {
+        while caller.transmit(now, &mut out).is_some() {
+            host.receive(now, address(0), &mut out);
+        }
+        while host.transmit(now, &mut out).is_some() {
+            caller.receive(now, address(1), &mut out);
+        }
+    }
+    let (accepted, _) = host.accept().unwrap();
+    caller.send(20, slot, &message(0, 1300));
+    caller.transmit(20, &mut out).unwrap();
+    // The command starts after the packet's header: kind, channel, length and sequence.
+    let mut put = |host: &mut Enet, channel: u8, sequence: u32| {
+        out[9] = channel;
+        out[12..16].copy_from_slice(&sequence.to_be_bytes());
+        host.receive(20, address(0), &mut out);
+    };
+    for sequence in 2..400 {
+        put(&mut host, 0, sequence);
+    }
+    for sequence in 1..400 {
+        put(&mut host, 1, sequence);
+    }
+    let unread = host.pipe(accepted).unread.len();
+    assert!((64_000..68_000).contains(&unread), "{unread}");
+    // The missing command still gets through once the reader has caught up.
+    host.pipe(accepted).unread.clear();
+    put(&mut host, 0, 1);
+    let unread = host.pipe(accepted).unread.len();
+    assert!(unread > 250_000, "{unread}");
+    host.release(20, accepted);
+    put(&mut host, 1, 60);
+    assert_eq!(host.pipe(accepted).unread.len(), 0);
 }
 
 #[test]

@@ -18,6 +18,9 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
+    /// The request names an identity that peers know by our own address, so it must fail
+    /// rather than go through a proxy.
+    pub direct_only: bool,
 }
 
 impl std::fmt::Debug for HttpRequest {
@@ -56,7 +59,13 @@ pub(crate) enum Verb {
     Leave,
 }
 
-pub(crate) fn request(address: &Address, me: &Identity, verb: &Verb) -> HttpRequest {
+/// `direct_only` as in [`HttpRequest`].
+pub(crate) fn request(
+    address: &Address,
+    me: &Identity,
+    direct_only: bool,
+    verb: &Verb,
+) -> HttpRequest {
     let name = match verb {
         Verb::Register => "new_peer",
         Verb::Status { .. } => "peer_status",
@@ -128,6 +137,7 @@ pub(crate) fn request(address: &Address, me: &Identity, verb: &Verb) -> HttpRequ
             (seed_header, seed),
         ],
         body,
+        direct_only,
     }
 }
 
@@ -238,7 +248,7 @@ mod tests {
     #[test]
     fn request_is_padded_encrypted_and_seeded() {
         let mut address: Address = "sop://broker.example:8080/11".parse().unwrap();
-        let sent = request(&address, &me(), &Verb::Register);
+        let sent = request(&address, &me(), true, &Verb::Register);
         assert_eq!(sent.url, "http://broker.example:8080/v1/new_peer");
         assert!(sent
             .headers
@@ -258,11 +268,11 @@ mod tests {
 
         address.https = true;
         address.alternate_seed = true;
-        let sent = request(&address, &me(), &Verb::Register);
+        let sent = request(&address, &me(), true, &Verb::Register);
         assert_eq!(sent.url, "https://broker.example/v1/new_peer");
         assert!(sent.headers.iter().any(|(k, _)| *k == "X-Message-Seed-1"));
 
-        let sent = request(&address, &me(), &Verb::Leave);
+        let sent = request(&address, &me(), true, &Verb::Leave);
         assert_eq!(sent.url, "https://broker.example/v1/del_peer");
     }
 

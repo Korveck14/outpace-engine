@@ -237,6 +237,7 @@ async fn the_engine_transport_refuses_private_brokers_and_peers() {
         url: "http://127.0.0.1:9/v1/new_peer".into(),
         headers: vec![],
         body: vec![],
+        direct_only: true,
     };
     let error = transport.post(request).await.unwrap_err();
     assert!(!error.to_string().contains("127.0.0.1"));

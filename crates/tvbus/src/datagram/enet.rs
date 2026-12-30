@@ -284,6 +284,9 @@ impl Peer {
 
     /// Take one sequenced command, which carries `body`. False if it must not be acknowledged.
     fn sequence(&mut self, command: &[u8]) -> bool {
+        if self.pipe.released {
+            return true;
+        }
         let sequence = u32_at(command, 4);
         let held = |channel: &Channel| channel.held + channel.assembling.len();
         let held = self.channels.iter().map(held).sum();
@@ -294,7 +297,7 @@ impl Peer {
         if ahead == 0 || ahead > u32::MAX / 2 {
             return true; // a repeat
         }
-        if !self.pipe.has_room() {
+        if !self.pipe.has_room(held) {
             return false;
         }
         if ahead > 1 {
@@ -681,6 +684,17 @@ impl Protocol for Enet {
             peer.end();
         } else if peer.closing.is_none() {
             peer.closing = Some(now + CLOSE_LIFETIME);
+        }
+    }
+
+    fn release(&mut self, now: Millis, slot: usize) {
+        self.close(now, slot);
+        let peer = self.peer(slot);
+        peer.pipe.release();
+        for channel in &mut peer.channels {
+            channel.reordered = BTreeMap::new();
+            channel.held = 0;
+            channel.assembling = Vec::new();
         }
     }
 

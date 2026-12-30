@@ -127,11 +127,16 @@ impl Peer {
         self.pipe.set_state(State::Closed);
         self.queue.clear();
         self.sent.clear();
-        self.reordered.clear();
-        self.held = 0;
+        self.discard();
         if !self.owned {
             self.pipe.released = true;
         }
+    }
+
+    fn discard(&mut self) {
+        self.reordered = BTreeMap::new();
+        self.held = 0;
+        self.assembling = Vec::new();
     }
 
     fn queue_message(&mut self, prefix: [u8; 2], message: &[u8]) {
@@ -217,13 +222,17 @@ impl Peer {
     }
 
     fn push(&mut self, sequence: u32, sent: u32, remaining: u8, payload: &[u8]) {
+        if self.pipe.released {
+            self.acks.push((sequence, sent));
+            return;
+        }
         let ahead = sequence.wrapping_sub(self.next_receive);
         let repeat = ahead > u32::MAX / 2;
-        if !repeat && (ahead >= RECEIVE_WINDOW || !self.pipe.has_room()) {
+        let held = self.held + self.assembling.len();
+        if !repeat && (ahead >= RECEIVE_WINDOW || !self.pipe.has_room(held)) {
             return;
         }
         let known = repeat || self.reordered.contains_key(&sequence);
-        let held = self.held + self.assembling.len();
         if !known && ahead > 0 && !self.pipe.may_hold(held, payload.len()) {
             return;
         }
@@ -483,6 +492,13 @@ impl Protocol for Kcp {
         } else if peer.closing.is_none() {
             peer.closing = Some(now + CLOSE_LIFETIME);
         }
+    }
+
+    fn release(&mut self, now: Millis, slot: usize) {
+        self.close(now, slot);
+        let peer = self.peer(slot);
+        peer.pipe.release();
+        peer.discard();
     }
 
     fn receive(&mut self, now: Millis, from: SocketAddrV4, datagram: &mut [u8]) {

@@ -119,8 +119,7 @@ pub fn feed(data: &[u8]) -> Fed {
 
     // Every connection ends in bounded time once its user is gone.
     for slot in std::mem::take(&mut feed.slots) {
-        feed.host.close(feed.now, slot);
-        feed.host.pipe(slot).released = true;
+        feed.host.release(feed.now, slot);
     }
     let until = feed.now + 60_000;
     while !feed.host.is_idle() {

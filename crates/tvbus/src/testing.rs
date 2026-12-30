@@ -63,6 +63,8 @@ pub struct Fake {
     pub began: Instant,
     /// Registrations.
     pub posts: AtomicUsize,
+    /// The fields of each registration.
+    pub registrations: Mutex<Vec<Value>>,
     /// Every other request to the broker: its verb and fields.
     pub reports: Mutex<Vec<(String, Value)>>,
     pub dials: AtomicUsize,
@@ -94,6 +96,7 @@ pub fn fake(scripts: Vec<Script>) -> Arc<Fake> {
             .collect(),
         began: Instant::now(),
         posts: AtomicUsize::new(0),
+        registrations: Mutex::default(),
         reports: Mutex::default(),
         dials: AtomicUsize::new(0),
         live: Arc::default(),
@@ -108,17 +111,18 @@ impl Transport for Fake {
         let seed = request.headers.iter().find(|(k, _)| *k == "X-Message-Seed");
         let peer_id = u64::from_str_radix(&seed.unwrap().1, 16).unwrap();
         let verb = request.url.rsplit('/').next().unwrap();
+        let mut body = request.body;
+        BodyCipher::new(peer_id.to_be_bytes()).decrypt(&mut body);
+        let end = body.iter().rposition(|byte| *byte != 0).unwrap() + 1;
+        let fields = serde_json::from_slice(&body[..end]).unwrap();
         if verb != "new_peer" {
-            let mut body = request.body;
-            BodyCipher::new(peer_id.to_be_bytes()).decrypt(&mut body);
-            let end = body.iter().rposition(|byte| *byte != 0).unwrap() + 1;
-            let fields = serde_json::from_slice(&body[..end]).unwrap();
             self.reports.lock().unwrap().push((verb.to_owned(), fields));
             return Ok(HttpReply {
                 status: 200,
                 body: encode_reply(&json!({"result_code": "0"}), peer_id.to_be_bytes()),
             });
         }
+        self.registrations.lock().unwrap().push(fields);
         self.posts.fetch_add(1, Relaxed);
         // The last reply repeats.
         let mut replies = self.replies.lock().unwrap();
@@ -174,6 +178,9 @@ pub struct Lan {
     sent: AtomicUsize,
     /// Whether every client is now behind a proxy.
     pub proxied: AtomicBool,
+    /// The proxy takes over during this request to a broker, counted from one, if not zero.
+    pub proxied_at: AtomicUsize,
+    posts: AtomicUsize,
 }
 
 impl Lan {
@@ -258,6 +265,12 @@ impl Transport for Node {
     }
 
     async fn post(&self, request: HttpRequest) -> io::Result<HttpReply> {
+        if self.lan.posts.fetch_add(1, Relaxed) + 1 == self.lan.proxied_at.load(Relaxed) {
+            self.lan.proxied.store(true, Relaxed);
+        }
+        if request.direct_only && !self.is_direct() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.others.post(request).await
     }
 

@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, OnceCell};
+use tokio::sync::{mpsc, watch, OnceCell};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout, Instant};
 
@@ -243,7 +243,8 @@ impl Scheduler {
 
     /// Tell the broker something, without waiting for or caring about its answer.
     fn report(&mut self, verb: Verb) {
-        let request = broker::request(&self.address, &self.shared.me(), &verb);
+        let (me, direct) = self.shared.identity();
+        let request = broker::request(&self.address, &me, direct, &verb);
         let transport = self.transport.clone();
         self.reporting.spawn(async move {
             let _ = transport.post(request).await;
@@ -252,6 +253,8 @@ impl Scheduler {
 
     async fn drive(&mut self) -> StreamError {
         let output = self.output.clone();
+        let upload = self.shared.upload.as_ref();
+        let mut limit = upload.map(|upload| upload.max_inbound.clone());
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -294,6 +297,7 @@ impl Scheduler {
                     // Try again after the interval.
                     _ => {}
                 },
+                Some(()) = changed(&mut limit) => {}
                 _ = tick.tick() => {}
             }
         }
@@ -388,22 +392,20 @@ impl Scheduler {
             }
             _ => {}
         }
-        let crowded = self.outbound().1 >= MAX_PEERS;
+        // Events of a peer that was already given up are stale.
+        if !self.peers.contains_key(&key) {
+            return None;
+        }
         if let Event::Accepted(record) = &event {
-            if !self.settle_duplicate(key, record.id) {
+            if !self.admit(key, record.id) {
                 self.forget_peer(key);
                 return None;
             }
         }
-        // Events of a peer that was already given up are stale.
         let peer = self.peers.get_mut(&key)?;
         match event {
             Event::Accepted(record) => {
                 let outbound = peer.from.is_none();
-                if crowded && outbound {
-                    self.forget_peer(key);
-                    return None;
-                }
                 peer.record = Some(record);
                 self.shared.add_peer(key, record);
                 self.accepted_any = true;
@@ -460,14 +462,16 @@ impl Scheduler {
         None
     }
 
+    /// Whether to keep a connection that has just been accepted.
+    ///
     /// Two peers may connect to each other at once. Both then have to keep the same
-    /// connection: the one that the peer with the lower id opened. Returns whether to keep the
-    /// new one, `key`, and otherwise drops the other.
-    fn settle_duplicate(&mut self, key: u64, id: [u8; 8]) -> bool {
+    /// connection: the one that the peer with the lower id opened. If that is the new one, it
+    /// replaces the other even when there are enough peers, or both could end.
+    fn admit(&mut self, key: u64, id: [u8; 8]) -> bool {
         let same = |peer: &Peer| peer.record.is_some_and(|record| record.id == id);
         let other = self.peers.iter().find(|(_, peer)| same(peer));
         let Some((&other, _)) = other else {
-            return true;
+            return key >= INBOUND || self.outbound().1 < MAX_PEERS;
         };
         let ours = |key: u64| key < INBOUND;
         if ours(key) == ours(other) || ours(key) != (self.shared.me().peer_id < id) {
@@ -520,16 +524,21 @@ impl Scheduler {
         })
     }
 
+    /// The most connections to accept, as the caller wants it right now.
+    fn inbound_limit(&self) -> usize {
+        match (&self.sockets.enet, &self.shared.upload) {
+            (Some(_), Some(upload)) if self.transport.is_direct() => *upload.max_inbound.borrow(),
+            _ => 0,
+        }
+    }
+
     /// Apply changes that the caller made to the transport and the inbound limit.
     fn follow_policy(&mut self) {
         if self.sockets.enet.is_some() && !self.transport.is_direct() {
             self.sockets.enet = None;
             self.kcp = Arc::default();
         }
-        let limit = match (&self.sockets.enet, &self.shared.upload) {
-            (Some(_), Some(upload)) => *upload.max_inbound.borrow(),
-            _ => 0,
-        };
+        let limit = self.inbound_limit();
         if limit == self.max_inbound {
             return;
         }
@@ -688,10 +697,10 @@ impl Scheduler {
         };
         if self.registering.is_empty() && now - self.registered_at >= wait {
             self.registered_at = now;
-            let (address, me) = (self.address.clone(), self.shared.me());
+            let (address, shared) = (self.address.clone(), self.shared.clone());
             let transport = self.transport.clone();
             self.registering
-                .spawn(async move { register(address, &*transport, &me).await });
+                .spawn(async move { register(address, &*transport, &shared).await });
         }
     }
 
@@ -712,7 +721,8 @@ impl Scheduler {
     /// Serve a peer that connected to us, or send it elsewhere.
     fn answer(&mut self, link: Link, from: SocketAddrV4) {
         let inbound = || self.peers.values().filter_map(|peer| peer.from);
-        let most = self.max_inbound;
+        // It may have changed since this caller was queued.
+        let most = self.max_inbound.min(self.inbound_limit());
         let same = inbound().filter(|other| other.ip() == from.ip()).count();
         if most == 0 || inbound().count() >= most + MAX_TURNED_AWAY || same >= MAX_INBOUND_PER_IP {
             return;
@@ -897,6 +907,11 @@ impl Scheduler {
 }
 
 /// Accept TCP connections for as long as anybody takes them.
+/// Ready when the inbound limit changes, or with `None` if it no longer can.
+async fn changed(limit: &mut Option<watch::Receiver<usize>>) -> Option<()> {
+    limit.as_mut()?.changed().await.ok()
+}
+
 async fn listen(
     mut listener: Box<dyn Listener>,
     called: mpsc::Sender<(Box<dyn PeerStream>, SocketAddrV4)>,
@@ -1019,6 +1034,48 @@ mod tests {
                 assert_eq!(kept, [if kept_inbound { INBOUND } else { 0 }]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_is_gone_does_not_replace_a_connection() {
+        let mut scheduler = scheduler();
+        // Its connection would win.
+        let theirs = [0; 8];
+        let ours = add(&mut scheduler, theirs, false);
+        scheduler.handle(ours, Event::Accepted(record(theirs)));
+        let caller = add(&mut scheduler, theirs, true);
+        scheduler.forget_peer(caller);
+        scheduler.handle(caller, Event::Accepted(record(theirs)));
+        assert!(scheduler.peers.contains_key(&ours));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_is_settled_before_the_peer_limit() {
+        let mut scheduler = scheduler();
+        let theirs = [0xff; 8];
+        let caller = add(&mut scheduler, theirs, true);
+        scheduler.handle(caller, Event::Accepted(record(theirs)));
+        let ours = add(&mut scheduler, theirs, false);
+        let extra = MAX_PEERS as u64 + 1;
+        let mut others = Vec::new();
+        for key in 1..=extra {
+            let mut other = record([key as u8; 8]);
+            other.external.set_port(5000 + key as u16);
+            others.push(other);
+        }
+        scheduler.add_candidates(others.clone());
+        for (key, other) in (1..extra).zip(others.iter().copied()) {
+            drop(scheduler.session(key, Opening::Call(other), None));
+            scheduler.handle(key, Event::Accepted(other));
+        }
+        // Theirs would lose on the other side too, so ours has to stay.
+        scheduler.handle(ours, Event::Accepted(record(theirs)));
+        assert!(scheduler.peers.contains_key(&ours) && !scheduler.peers.contains_key(&caller));
+        // One more peer is too many.
+        let last = others[MAX_PEERS];
+        drop(scheduler.session(extra, Opening::Call(last), None));
+        scheduler.handle(extra, Event::Accepted(last));
+        assert!(!scheduler.peers.contains_key(&extra));
     }
 
     #[tokio::test]

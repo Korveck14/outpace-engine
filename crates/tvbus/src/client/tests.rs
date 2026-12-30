@@ -426,8 +426,10 @@ async fn follows_the_inbound_limit_and_a_proxy_that_takes_over() {
     limit.send(1).unwrap();
     sleep(Duration::from_secs(120)).await;
     assert_eq!(peers(), 3);
+    // Between two ticks of the scheduler, to see that it does not wait for one.
+    sleep(Duration::from_millis(100)).await;
     limit.send(0).unwrap();
-    sleep(Duration::from_secs(1)).await;
+    sleep(Duration::from_millis(1)).await;
     assert_eq!(peers(), 2);
     limit.send(1).unwrap();
     sleep(Duration::from_secs(600)).await;
@@ -465,4 +467,28 @@ async fn a_proxy_that_takes_over_hides_the_learned_address() {
     assert_ne!(status()["peer_id"], before);
     second.abort();
     first.abort();
+}
+
+/// The proxy may take over after a request was written and before it is sent.
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_direct_connection_never_uses_the_proxy() {
+    // The first request is redirected, and the proxy takes over during the second.
+    for (at, identities) in [(1, 1), (2, 2)] {
+        let lan = Arc::new(Lan::default());
+        lan.proxied_at.store(at, Relaxed);
+        let source = fake(vec![Script::default()]);
+        let redirect = json!({"result_code": "-111",
+            "redirect_url": format!("sop://other.example:80/{CHANNEL}")});
+        source.replies.lock().unwrap().insert(0, redirect);
+        let mut stream = join(&lan, [198, 51, 100, 1], &source, false, upload(2)).await;
+        assert_consecutive(&read(&mut stream, 5).await);
+        let sent = source.registrations.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "each step was accepted once");
+        let mut ids: Vec<_> = sent
+            .iter()
+            .map(|sent| sent["peer_id"].to_string())
+            .collect();
+        ids.dedup();
+        assert_eq!(ids.len(), identities);
+    }
 }

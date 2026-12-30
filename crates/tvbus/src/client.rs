@@ -222,7 +222,7 @@ pub async fn open(
         sockets.enet = Some(Host::new(protocol, socket, Some(accepted)));
     }
     let shared = Arc::new(Shared::new(me, options.upload, transport.clone()));
-    let registration = register(address.clone(), &*transport, &shared.me()).await?;
+    let registration = register(address.clone(), &*transport, &shared).await?;
     let stats = StatsHandle(shared.counters.clone());
     let (output, blocks) = mpsc::channel(OUTPUT_BLOCKS);
     let scheduler = schedule::Scheduler::new(
@@ -244,17 +244,21 @@ pub async fn open(
 async fn register(
     mut address: Address,
     transport: &dyn Transport,
-    me: &Identity,
+    shared: &Shared,
 ) -> Result<Registration, OpenError> {
     for _ in 0..=MAX_REDIRECTS {
-        let reply = transport
-            .post(broker::request(&address, me, &Verb::Register))
-            .await
-            .map_err(|error| OpenError::Transport(error.kind()))?;
+        // A proxy may take over at any time, and then we are someone else.
+        let (me, direct) = shared.identity();
+        let request = broker::request(&address, &me, direct, &Verb::Register);
+        let reply = match transport.post(request).await {
+            Ok(reply) => reply,
+            Err(_) if direct && !transport.is_direct() => continue,
+            Err(error) => return Err(OpenError::Transport(error.kind())),
+        };
         if reply.status != 200 {
             return Err(OpenError::HttpStatus(reply.status));
         }
-        match broker::parse_reply(reply.body, me) {
+        match broker::parse_reply(reply.body, &me) {
             Reply::Registered { peers, block_ms } => {
                 return Ok(Registration {
                     address,

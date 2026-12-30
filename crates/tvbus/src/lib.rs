@@ -64,7 +64,8 @@ pub trait Listener: Send + 'static {
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// POST `request` without following redirects. The reply body must be capped at
-    /// [`broker::MAX_REPLY`] bytes and must not be decompressed.
+    /// [`broker::MAX_REPLY`] bytes and must not be decompressed. A `direct_only` request must
+    /// fail if it would go through a proxy, judged when its route is chosen.
     async fn post(&self, request: broker::HttpRequest) -> io::Result<broker::HttpReply>;
     /// Open a TCP connection to a peer.
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>>;

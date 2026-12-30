@@ -105,12 +105,17 @@ impl Shared {
 
     /// Who we are at the moment. A session keeps the identity that it began with.
     pub fn me(&self) -> Identity {
+        self.identity().0
+    }
+
+    /// Who we are, and whether to say so only from our own address.
+    pub fn identity(&self) -> (Identity, bool) {
         let mut me = lock(&self.me);
         if !me.1 && !self.transport.is_direct() {
             // Nothing may link the proxy's address to ours.
             *me = (Identity::random(), true);
         }
-        me.0
+        (me.0, !me.1)
     }
 
     pub fn set_reachability(&self, external: SocketAddrV4, link_type: u16) {
