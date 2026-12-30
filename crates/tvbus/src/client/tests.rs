@@ -241,7 +241,8 @@ async fn shutdown_and_drop_stop_every_session() {
 
 #[tokio::test(start_paused = true)]
 async fn the_start_distance_is_bounded_by_the_window() {
-    for (seconds, expected) in [(0, FIRST + 104), (30, FIRST + 44), (3600, FIRST + 24)] {
+    // The oldest quarter ends at 26. Its keyframe at 24 is not used, even with none in between.
+    for (seconds, expected) in [(0, FIRST + 104), (30, FIRST + 44), (3600, FIRST + 26)] {
         let fake = fake(vec![Script::default()]);
         let behind = Duration::from_secs(seconds);
         let mut stream = open(&address(), fake, behind).await.unwrap();

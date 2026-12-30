@@ -86,6 +86,53 @@ async fn realigns_blocks_that_split_packets() {
         .all(|block| *block == [block[0]; 7]));
 }
 
+#[test]
+fn marks_lost_packets_where_the_loss_is() {
+    let block = |media: Vec<u8>| tvbus::Block {
+        media: media.into(),
+        discontinuity: false,
+    };
+    // Each packet is numbered, so that the output names what was kept.
+    let numbered = |ids: std::ops::Range<u32>| -> Vec<u8> {
+        ids.flat_map(|id| packets(id)[..188].to_vec()).collect()
+    };
+    let run = |blocks: Vec<Vec<u8>>| {
+        let (mut realigner, mut ready) = (Realigner::default(), VecDeque::new());
+        for media in blocks {
+            realigner.push(block(media), &mut ready);
+        }
+        ready
+            .into_iter()
+            .map(|(media, lost)| (media.chunks(188).map(first_id).collect::<Vec<_>>(), lost))
+            .collect::<Vec<_>>()
+    };
+
+    // The first packet of a block is damaged, after aligned output.
+    let mut damaged = numbered(3..6);
+    damaged[0] = 0;
+    assert_eq!(
+        run(vec![numbered(0..3), damaged, numbered(6..8)]),
+        [(vec![0, 1, 2], false), (vec![4], true), (vec![5, 6], false)]
+    );
+
+    // Bytes are missing in the middle of a block: only what follows them is marked. The cut
+    // packet, 3, is kept and takes the start of packet 4 with it.
+    let mut cut = numbered(0..7);
+    cut.drain(3 * 188 + 10..3 * 188 + 50);
+    assert_eq!(run(vec![cut]), [(vec![0, 1, 2, 3], false), (vec![5], true)]);
+
+    // Packets split between blocks lose nothing.
+    let whole = numbered(3..9);
+    let split = run(vec![
+        numbered(0..3),
+        whole[..500].to_vec(),
+        whole[500..].to_vec(),
+    ]);
+    assert!(split.iter().all(|(_, lost)| !lost), "{split:?}");
+    let ids: Vec<_> = split.into_iter().flat_map(|(ids, _)| ids).collect();
+    assert_eq!(ids, (0..8).collect::<Vec<_>>());
+}
+
 #[tokio::test(start_paused = true)]
 async fn marks_media_that_no_peer_could_supply() {
     let script = Script {
@@ -136,6 +183,12 @@ async fn failures_are_classified_without_identifying_the_channel() {
     let not_ts = provider(channel(vec![not_ts], packets));
     assert!(matches!(
         error(not_ts, ID).await,
+        ProviderError::Unresolvable(_)
+    ));
+    // Declared as MPEG-TS, but without a packet: fails at the start deadline too.
+    let zeros = provider(channel(vec![Script::default()], |_| vec![0; 7 * 188]));
+    assert!(matches!(
+        error(zeros, ID).await,
         ProviderError::Unresolvable(_)
     ));
     for id in ["", "nonsense", "sop://broker.example:80/11"] {

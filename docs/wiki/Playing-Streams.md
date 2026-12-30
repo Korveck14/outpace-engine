@@ -7,8 +7,8 @@ Outpace has two HTTP interfaces for playback:
 - the **AceStream-compatible API** (`/ace/...`, `/server/api`). It is on by default, for apps and
   add-ons written for the original engine. Set `OUTPACE_ACE_COMPAT=0` to turn it off.
 
-Both serve the same streams. A stream opened through one interface is shared with viewers on the
-other.
+Both serve the same Ace streams; [TVBus](TVBus) channels play through the native API only. A
+stream opened through one interface is shared with viewers on the other.
 
 Examples use `http://127.0.0.1:6878` and the placeholder id
 `0123456789abcdef0123456789abcdef01234567`.

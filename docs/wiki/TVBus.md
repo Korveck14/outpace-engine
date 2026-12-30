@@ -64,5 +64,7 @@ public IP address, unless you use a proxy or VPN. Outpace uses a new random peer
 start and doesn't put your address in its messages.
 
 Private, loopback and other special addresses are refused. With an
-[outbound proxy](Outbound-Proxy) active, broker requests and peer connections go through it.
+[outbound proxy](Outbound-Proxy) active, broker requests and peer connections go through it. The
+proxy then looks up the broker's host name, so Outpace can't check which address it leads to. If
+your proxy can reach private services, block those destinations on the proxy.
 [Private peer mode](Private-Peer-Mode) refuses to start with TVBus on.

@@ -481,7 +481,7 @@ impl Scheduler {
     }
 
     /// `behind` the newest block, on a keyframe if one is flagged before that point. The oldest
-    /// quarter of the window is left alone, because peers are about to drop it.
+    /// quarter of the window is never chosen, because peers are about to drop it.
     fn choose_start(&self) -> Option<u32> {
         let block_ms = self.block_ms.unwrap_or(DEFAULT_BLOCK_MS);
         let behind = self.behind.as_millis().div_ceil(block_ms.into());
@@ -489,11 +489,13 @@ impl Scheduler {
         self.windows()
             .filter_map(|window| {
                 let count = window.available().count();
-                let target = count.checked_sub(1)?.saturating_sub(behind).max(count / 4);
+                let oldest = count / 4;
+                let target = count.checked_sub(1)?.saturating_sub(behind).max(oldest);
                 let (fallback, _) = window.available().nth(target)?;
                 let keyframe = window
                     .available()
                     .take(target + 1)
+                    .skip(oldest)
                     .filter(|(_, key)| *key)
                     .last();
                 Some(keyframe.map_or(fallback, |(id, _)| id))

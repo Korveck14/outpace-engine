@@ -14,6 +14,7 @@ use ace_swarm::http_fetch::{self, FetchPolicy, FetchUrl, PostRequest};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,7 @@ use tvbus::broker::{HttpReply, HttpRequest, MAX_REPLY};
 use tvbus::{Address, MediaStream, OpenError, PeerStream, StreamError, Transport};
 
 const SCHEME: &str = "tvbus://";
-/// How long a start may take to produce media once the broker has accepted.
+/// How long a start may take to produce usable media once the broker has accepted.
 const FIRST_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Started this much further back than the startup buffer needs, to allow for keyframes.
 const START_MARGIN: Duration = Duration::from_secs(5);
@@ -134,7 +135,7 @@ impl StreamProvider for TvbusProvider {
         let address = address(id)?;
         let startup = self.session_policy.borrow().startup_buffer;
         let behind = Duration::from_millis(startup.target_ms) + START_MARGIN;
-        let mut stream = tvbus::open(&address, self.transport.clone(), behind)
+        let stream = tvbus::open(&address, self.transport.clone(), behind)
             .await
             .map_err(|error| {
                 crate::alog!("[tvbus] start failed: {error}");
@@ -142,33 +143,36 @@ impl StreamProvider for TvbusProvider {
             })?;
         let registered = Instant::now();
         progress.resolved();
-        // Wait for media, so that a channel without usable peers fails instead of playing nothing.
-        let first = tokio::time::timeout(FIRST_BLOCK_TIMEOUT, stream.next())
-            .await
-            .unwrap_or(Err(StreamError::NoPeers));
-        let first = match first {
-            Ok(block) => block,
-            Err(error) => {
-                crate::alog!("[tvbus] start failed: {error}");
-                stream.shutdown().await;
-                return Err(stream_error(error).into());
-            }
-        };
-        crate::alog!(
-            "[tvbus] first media after {} ms",
-            registered.elapsed().as_millis()
-        );
         let stats = Arc::new(Stats {
             stream: stream.stats(),
             rate: Mutex::new((Instant::now(), 0, 0)),
         });
-        let source = TvbusSource {
+        let mut source = TvbusSource {
             stream,
-            first: Some(first),
             stats,
-            resync: None,
+            ready: VecDeque::new(),
+            realigner: Realigner::default(),
+            received: false,
             discontinuity: false,
         };
+        // Wait for whole packets, so that a channel without usable peers or media fails instead
+        // of playing nothing.
+        let first = tokio::time::timeout(FIRST_BLOCK_TIMEOUT, source.fill())
+            .await
+            .unwrap_or(Err(if source.received {
+                StreamError::UnsupportedMedia
+            } else {
+                StreamError::NoPeers
+            }));
+        if let Err(error) = first {
+            crate::alog!("[tvbus] start failed: {error}");
+            source.shutdown().await;
+            return Err(stream_error(error).into());
+        }
+        crate::alog!(
+            "[tvbus] first media after {} ms",
+            registered.elapsed().as_millis()
+        );
         Ok(StartupBufferedSource::for_live(
             Box::new(source),
             startup,
@@ -194,8 +198,9 @@ struct Stats {
 
 impl StatsReader for Stats {
     fn snapshot(&self) -> SourceStats {
-        let stats = self.stream.snapshot();
         let mut rate = self.rate.lock().unwrap();
+        // Read under the lock, so that the count is never older than the stored one.
+        let stats = self.stream.snapshot();
         let elapsed = rate.0.elapsed();
         if elapsed >= RATE_WINDOW {
             let bytes = u128::from(stats.downloaded - rate.1);
@@ -212,45 +217,92 @@ impl StatsReader for Stats {
     }
 }
 
+/// Whole packets, and whether media is missing right before them.
+type Chunk = (Bytes, bool);
+
+/// Cuts blocks into whole packets. Every block seen so far held whole packets, so those pass
+/// through uncopied until one does not.
+#[derive(Default)]
+struct Realigner {
+    resync: Option<TsResync>,
+    /// Packets were output since the last gap, so the next block should start with one.
+    continuing: bool,
+    /// Whether media is missing before the next packet.
+    lost: bool,
+}
+
+impl Realigner {
+    fn push(&mut self, block: tvbus::Block, ready: &mut VecDeque<Chunk>) {
+        if block.discontinuity {
+            *self = Self {
+                lost: true,
+                ..Self::default()
+            };
+        }
+        if self.resync.is_none() && is_aligned(&block.media) {
+            self.continuing = true;
+            ready.push_back((block.media, std::mem::take(&mut self.lost)));
+            return;
+        }
+        let output = self
+            .resync
+            .get_or_insert_with(TsResync::new)
+            .push_report(&block.media);
+        // `TsResync` does not report what it drops before its first packet.
+        if self.continuing {
+            let dropped = output.selected.first().map_or(output.consumed, |s| s.start);
+            self.lost |= dropped > 0;
+            self.continuing = output.selected.is_empty();
+        }
+        let media = Bytes::from(output.bytes);
+        let mut start = 0;
+        for boundary in output.boundaries {
+            if boundary.output_offset > start {
+                let chunk = media.slice(start..boundary.output_offset);
+                ready.push_back((chunk, std::mem::take(&mut self.lost)));
+                start = boundary.output_offset;
+            }
+            self.lost = true;
+        }
+        if start < media.len() {
+            ready.push_back((media.slice(start..), std::mem::take(&mut self.lost)));
+        }
+    }
+}
+
 struct TvbusSource {
     stream: MediaStream,
-    /// The block that proved the channel plays.
-    first: Option<tvbus::Block>,
     stats: Arc<Stats>,
-    /// Set once a block does not hold whole packets. Every block seen so far has.
-    resync: Option<TsResync>,
+    ready: VecDeque<Chunk>,
+    realigner: Realigner,
+    received: bool,
     discontinuity: bool,
+}
+
+impl TvbusSource {
+    /// Wait until `ready` holds media.
+    async fn fill(&mut self) -> Result<(), StreamError> {
+        while self.ready.is_empty() {
+            let block = self.stream.next().await?;
+            self.received = true;
+            self.realigner.push(block, &mut self.ready);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl TsSource for TvbusSource {
     async fn next(&mut self) -> Option<Bytes> {
-        loop {
-            let block = match self.first.take() {
-                Some(block) => block,
-                None => match self.stream.next().await {
-                    Ok(block) => block,
-                    Err(StreamError::Closed) => return None,
-                    Err(error) => {
-                        crate::alog!("[tvbus] stream ended: {error}");
-                        return None;
-                    }
-                },
-            };
-            if block.discontinuity {
-                self.resync = None;
-                self.discontinuity = true;
+        if let Err(error) = self.fill().await {
+            if error != StreamError::Closed {
+                crate::alog!("[tvbus] stream ended: {error}");
             }
-            if self.resync.is_none() && is_aligned(&block.media) {
-                return Some(block.media);
-            }
-            let resync = self.resync.get_or_insert_with(TsResync::new);
-            let output = resync.push_report(&block.media);
-            self.discontinuity |= output.discarded_bytes > 0;
-            if !output.bytes.is_empty() {
-                return Some(output.bytes.into());
-            }
+            return None;
         }
+        let (media, lost) = self.ready.pop_front()?;
+        self.discontinuity |= lost;
+        Some(media)
     }
 
     async fn shutdown(&mut self) {
