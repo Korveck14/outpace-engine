@@ -5,7 +5,7 @@ edition = "2021"
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Client for public, unencrypted TVBus channels over TCP"
+description = "Client for public, unencrypted TVBus channels"
 
 [features]
 # Lets dependent crates' tests script a broker and peers. Never enabled in a build.

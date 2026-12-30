@@ -1,10 +1,9 @@
 //! Client for public, unencrypted TVBus channels, written from
 //! `docs/protocol/notes/77-tvbus-public-client.md`.
 //!
-//! It is TCP only: peers that need the modified ENet, KCP or a relay are ignored, so playback
-//! depends on a channel having peers that accept inbound TCP (so far, only cache nodes have).
-//! It downloads only, and advertises an empty availability map. Accounts, access codes and
-//! premium channels are out of scope.
+//! It reaches peers over TCP, the modified ENet that players call "UDP", and KCP, directly or
+//! through a relay. It uploads what it plays, and accepts connections, when the caller allows
+//! it. Accounts, access codes and premium channels are out of scope.
 //!
 //! The crate opens no sockets itself. The caller supplies a [`Transport`], which keeps proxying,
 //! TLS and address policy in one place. Errors and `Debug` output never contain a channel
@@ -14,25 +13,54 @@ pub mod address;
 pub mod broker;
 pub mod client;
 mod crypto;
+mod datagram;
 mod peer;
+mod shared;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod wire;
 
 pub use address::{Address, AddressError};
-pub use client::{open, Block, MediaStream, OpenError, Stats, StreamError};
+pub use client::{open, Block, MediaStream, OpenError, Options, Stats, StreamError};
+pub use shared::Upload;
 
 use async_trait::async_trait;
 use std::io;
 use std::net::SocketAddrV4;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A connected peer byte stream.
 pub trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
 
+/// A UDP socket. A datagram that must not be sent or received, by the caller's address policy,
+/// should simply disappear, as if the network had lost it.
+pub trait DatagramSocket: Send + Sync + 'static {
+    fn local_port(&self) -> u16;
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddrV4>>;
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        datagram: &[u8],
+        to: SocketAddrV4,
+    ) -> Poll<io::Result<()>>;
+}
+
+/// Accepts peers' TCP connections.
+#[async_trait]
+pub trait Listener: Send + 'static {
+    async fn accept(&mut self) -> io::Result<(Box<dyn PeerStream>, SocketAddrV4)>;
+}
+
 /// All network access. Addresses come from the channel address, the broker and other peers, so
-/// an implementation must apply its own destination policy to both methods and bound their time.
+/// an implementation must apply its own destination policy to every method and bound their
+/// time.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// POST `request` without following redirects. The reply body must be capped at
@@ -40,4 +68,12 @@ pub trait Transport: Send + Sync + 'static {
     async fn post(&self, request: broker::HttpRequest) -> io::Result<broker::HttpReply>;
     /// Open a TCP connection to a peer.
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>>;
+    /// Open a UDP socket on any port. An error means that UDP is not to be used.
+    async fn bind_udp(&self) -> io::Result<Arc<dyn DatagramSocket>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Accept TCP connections on `port`. An error means that none are accepted.
+    async fn listen(&self, _port: u16) -> io::Result<Box<dyn Listener>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }

@@ -1,8 +1,14 @@
-//! One TCP peer session. It turns the byte stream into [`Event`]s for the scheduler.
+//! One peer session, over any transport. It turns the peer's messages into [`Event`]s for the
+//! scheduler, and serves the peer's own requests from the shared store.
 
-use crate::wire::{self, Identity, Malformed, Message, PeerRecord};
+use crate::shared::Shared;
+use crate::wire::{self, Malformed, Message, PeerRecord};
 use crate::PeerStream;
 use bytes::{Bytes, BytesMut};
+use std::collections::VecDeque;
+use std::net::SocketAddrV4;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -13,7 +19,13 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// A live peer sends its map about once per block.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAP_INTERVAL: Duration = Duration::from_secs(5);
+/// How often to send our map, with and without blocks to offer.
+const MAP_INTERVAL: Duration = Duration::from_secs(1);
+const EMPTY_MAP_INTERVAL: Duration = Duration::from_secs(5);
+/// How often to send our peer list, and how many peers a new caller gets at once.
+const LIST_INTERVAL: Duration = Duration::from_secs(60);
+const LIST_ON_ACCEPT: usize = 10;
+const MAX_RECEIVED_LIST: usize = 64;
 /// The largest live block was 245 KB.
 const MAX_BLOCK: usize = 4 * 1024 * 1024;
 /// Reserved up front for a block; a larger one grows as its bytes arrive.
@@ -22,13 +34,32 @@ const INITIAL_BLOCK: usize = 256 * 1024;
 const MAX_WANTED: usize = 64;
 /// Two of the largest messages, so a partial one always has room to complete.
 const READ_BUFFER: usize = 2 * 64 * 1024;
+/// What players write to TCP at once.
+pub(crate) const TCP_MESSAGE: usize = 1440;
+/// Media put in the write buffer at once. Small, so that our own messages do not wait long.
+const WRITE_BATCH: usize = 8;
+/// As in players. Requests beyond it are declined.
+const MAX_UPLOADS: usize = 50;
+/// Answers waiting to be written. A peer that asks without reading is cut off.
+const MAX_ANSWERS: usize = 64 * 1024;
+/// The most that a stream header from a peer may take. Live ones took 56 bytes.
+const MAX_HEADER: usize = 1024;
 
 pub(crate) enum Event {
-    Accepted,
-    Header { media_type: u32, block_ms: u32 },
+    /// The handshake is complete. The record is what others can reach the peer by.
+    Accepted(PeerRecord),
+    Header {
+        media_type: u32,
+        block_ms: u32,
+    },
     Map(Window),
-    Block { id: u32, media: Bytes },
-    Unavailable { id: u32 },
+    Block {
+        id: u32,
+        media: Bytes,
+    },
+    Unavailable {
+        id: u32,
+    },
     Peers(Vec<PeerRecord>),
     Closed,
 }
@@ -65,44 +96,174 @@ impl Window {
 /// Ids to request, ascending.
 pub(crate) type Request = Vec<u32>;
 
+/// How a session begins.
+#[derive(Clone, Copy)]
+pub(crate) enum Opening {
+    /// We connected to this peer.
+    Call(PeerRecord),
+    /// A peer connected to us from this address. With `full`, it only gets a peer list.
+    Answer { from: SocketAddrV4, full: bool },
+}
+
 pub(crate) struct Session {
     pub key: u64,
     pub channel: u32,
-    pub me: Identity,
-    pub remote: PeerRecord,
+    pub shared: Arc<Shared>,
+    pub opening: Opening,
+    /// The largest message the transport carries whole.
+    pub room: usize,
+    /// The peer's address, on transports where players tell each other.
+    pub seen_as: Option<SocketAddrV4>,
     pub events: mpsc::Sender<(u64, Event)>,
     pub requests: mpsc::Receiver<Request>,
 }
 
+/// Messages on their way to the peer. Everything in `buffer` is scrambled and consists of
+/// whole messages.
+struct Outbox {
+    key: u8,
+    room: usize,
+    buffer: Vec<u8>,
+    written: usize,
+    /// Blocks to upload, and how far the first one has got.
+    uploads: VecDeque<(u32, Bytes)>,
+    offset: usize,
+    /// When the peer last took data, or had none waiting.
+    moving_at: Instant,
+    /// Whether the peer has had a map from us.
+    mapped: bool,
+}
+
+impl Outbox {
+    fn is_empty(&self) -> bool {
+        self.written == self.buffer.len()
+    }
+
+    /// Queue a message. `None` if the peer has stopped reading.
+    fn push(&mut self, mut message: Vec<u8>) -> Option<()> {
+        if self.is_empty() {
+            self.buffer.clear();
+            self.written = 0;
+            self.moving_at = Instant::now();
+        } else if self.written > 0 {
+            self.buffer.drain(..self.written);
+            self.written = 0;
+        }
+        wire::scramble(&mut message, self.key);
+        self.buffer.extend(message);
+        (self.buffer.len() <= MAX_ANSWERS).then_some(())
+    }
+
+    /// Put more media in an empty buffer. Returns how many bytes of it.
+    fn refill(&mut self) -> usize {
+        if !self.is_empty() || self.uploads.is_empty() {
+            return 0;
+        }
+        self.buffer.clear();
+        self.written = 0;
+        self.moving_at = Instant::now();
+        let mut added = 0;
+        for _ in 0..WRITE_BATCH {
+            let Some((id, media)) = self.uploads.front() else {
+                break;
+            };
+            let (buffer, key) = (&mut self.buffer, self.key);
+            let next = wire::put_fragment(buffer, *id, media, self.offset, self.room, key);
+            added += next - self.offset;
+            self.offset = next;
+            if next >= media.len() {
+                self.uploads.pop_front();
+                self.offset = 0;
+            }
+        }
+        added
+    }
+
+    fn wrote(&mut self, len: usize) {
+        self.written += len;
+        self.moving_at = Instant::now();
+    }
+
+    /// Forget blocks that the peer no longer wants, except one that is partly sent.
+    fn drop_before(&mut self, window_start: u32) {
+        let started = self.offset > 0;
+        let mut first = true;
+        self.uploads.retain(|(id, _)| {
+            let keep = *id >= window_start || (started && first);
+            first = false;
+            keep
+        });
+    }
+}
+
 impl Session {
     /// Run until the connection ends. The caller reports the end to the scheduler.
-    pub async fn run(mut self, mut stream: Box<dyn PeerStream>) {
+    pub async fn run(mut self, stream: Box<dyn PeerStream>) {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let key = match &self.opening {
+            Opening::Call(remote) => wire::scramble_key(remote.internal_port),
+            // Known once the caller has introduced itself.
+            Opening::Answer { .. } => 0,
+        };
+        let mut out = Outbox {
+            key,
+            room: self.room,
+            buffer: Vec::new(),
+            written: 0,
+            uploads: VecDeque::new(),
+            offset: 0,
+            moving_at: Instant::now(),
+            mapped: false,
+        };
         // Whatever ended it, the scheduler treats every peer failure the same way.
-        let _ = self.drive(&mut stream).await;
+        let _ = self.drive(&mut reader, &mut writer, &mut out).await;
         let _ = timeout(Duration::from_secs(1), async {
-            let quit = wire::quit(self.channel, &self.me);
-            let _ = self.send(&mut stream, quit).await;
-            let _ = stream.shutdown().await;
+            // Finish the messages already begun, or the peer could not read the goodbye.
+            let quit = wire::quit(self.channel, &self.shared.me());
+            let _ = out.push(quit);
+            let _ = writer.write_all(&out.buffer[out.written..]).await;
+            let _ = writer.shutdown().await;
         })
         .await;
     }
 
-    async fn drive(&mut self, stream: &mut Box<dyn PeerStream>) -> Option<()> {
-        let opened = Instant::now();
-        let receive_key = wire::scramble_key(self.me.port);
-        self.send(stream, wire::connect(self.channel, &self.me))
-            .await?;
+    async fn drive(
+        &mut self,
+        reader: &mut (impl AsyncReadExt + Unpin),
+        writer: &mut (impl AsyncWriteExt + Unpin),
+        out: &mut Outbox,
+    ) -> Option<()> {
+        let me = self.shared.me();
+        let receive_key = wire::scramble_key(me.port);
+        if let Opening::Call(_) = self.opening {
+            out.push(wire::connect(self.channel, &me))?;
+        }
         let mut buffer = vec![0u8; READ_BUFFER].into_boxed_slice();
         let mut filled = 0;
-        let mut accepted = false;
-        let mut deadline = opened + ACCEPT_TIMEOUT;
+        let (mut accepted, mut served) = (false, false);
+        let mut deadline = Instant::now() + ACCEPT_TIMEOUT;
         let mut window: Option<(u32, usize)> = None;
         let mut blocks = Assembler::default();
-        let mut maps = interval(MAP_INTERVAL);
+        let map_interval = if self.shared.upload.is_some() {
+            MAP_INTERVAL
+        } else {
+            EMPTY_MAP_INTERVAL
+        };
+        let mut maps = interval(map_interval);
         maps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut lists = tokio::time::interval_at(Instant::now() + LIST_INTERVAL, LIST_INTERVAL);
         loop {
+            let media = out.refill();
+            if media > 0 {
+                let counters = &self.shared.counters;
+                counters.uploaded.fetch_add(media as u64, Relaxed);
+                if !std::mem::replace(&mut served, true) {
+                    counters.peers_served.fetch_add(1, Relaxed);
+                }
+            }
+            let stuck = out.moving_at + WRITE_TIMEOUT;
             tokio::select! {
-                read = stream.read(&mut buffer[filled..]) => {
+                read = reader.read(&mut buffer[filled..]) => {
                     let read = read.ok().filter(|read| *read > 0)?;
                     filled += read;
                     let mut at = 0;
@@ -113,27 +274,27 @@ impl Session {
                         let message = &mut buffer[at..at + len];
                         at += len;
                         wire::scramble(message, receive_key);
-                        let event = match wire::parse(message).ok()? {
-                            Message::Accept { channel_low } if !accepted => {
-                                if channel_low != self.channel & 0x00ff_ffff {
-                                    return None;
+                        let message = wire::parse(message).ok()?;
+                        if !accepted {
+                            match self.greet(&message, out).await? {
+                                Some(record) => {
+                                    accepted = true;
+                                    self.emit(Event::Accepted(record)).await?;
                                 }
-                                accepted = true;
-                                let ask = wire::header_request(self.channel, &self.me);
-                                self.send(stream, ask).await?;
-                                Some(Event::Accepted)
+                                None => self.answer(&message, out)?,
                             }
+                            continue;
+                        }
+                        let event = match message {
                             Message::Deny { .. } | Message::Quit => return None,
                             Message::Peers(peers) => {
-                                let peers = peers.iter().take(64).collect();
-                                self.emit(Event::Peers(peers)).await?;
-                                // Before an accept, a peer list is a refusal.
-                                if !accepted {
-                                    return None;
-                                }
-                                None
+                                let peers = peers.iter().take(MAX_RECEIVED_LIST).collect();
+                                Some(Event::Peers(peers))
                             }
-                            Message::StreamHeader { media_type, block_ms } => {
+                            Message::StreamHeader { media_type, block_ms, body } => {
+                                if body.len() <= MAX_HEADER {
+                                    self.shared.set_header(body);
+                                }
                                 Some(Event::Header { media_type, block_ms })
                             }
                             Message::Map(map) if map.channel == self.channel => {
@@ -150,7 +311,10 @@ impl Session {
                             Message::More { block, offset, media } => {
                                 blocks.more(block, offset, media).ok()?
                             }
-                            _ => None,
+                            other => {
+                                self.answer(&other, out)?;
+                                None
+                            }
                         };
                         if let Some(event) = event {
                             self.emit(event).await?;
@@ -162,37 +326,148 @@ impl Session {
                         deadline = Instant::now() + IDLE_TIMEOUT;
                     }
                 }
+                wrote = writer.write(&out.buffer[out.written..]), if !out.is_empty() => {
+                    out.wrote(wrote.ok().filter(|wrote| *wrote > 0)?);
+                }
                 request = self.requests.recv() => {
                     // A closed channel means the scheduler has dropped this peer.
                     let ids = request?;
                     let (start, len) = window?;
+                    // Cache nodes were seen to deny every block until they had our map.
+                    if !std::mem::replace(&mut out.mapped, true) {
+                        out.push(self.shared.map(self.channel, self.seen_as)?)?;
+                    }
                     blocks.want(&ids);
-                    self.send(stream, wire::block_request(&ids, start, len)).await?;
+                    out.push(wire::block_request(&ids, start, len))?;
                 }
-                _ = maps.tick(), if accepted && window.is_some() => {
-                    let (start, len) = window?;
-                    let uptime = opened.elapsed().as_secs() as u32;
-                    self.send(stream, wire::empty_map(self.channel, start, len, uptime)).await?;
+                _ = maps.tick(), if accepted => {
+                    if let Some(map) = self.shared.map(self.channel, self.seen_as) {
+                        out.push(map)?;
+                        out.mapped = true;
+                    }
+                }
+                _ = lists.tick(), if accepted && self.shared.window().is_some() => {
+                    out.push(self.peer_list(wire::MAX_LISTED))?;
                 }
                 () = sleep_until(deadline) => return None,
+                () = sleep_until(stuck), if !out.is_empty() => return None,
             }
         }
+    }
+
+    /// Handle a message before the handshake is over. Returns the peer once it is, and `None`
+    /// inside if the message was no part of it.
+    async fn greet(
+        &mut self,
+        message: &Message<'_>,
+        out: &mut Outbox,
+    ) -> Option<Option<PeerRecord>> {
+        match (self.opening, message) {
+            (Opening::Call(remote), Message::Accept { channel_low }) => {
+                if *channel_low != self.channel & 0x00ff_ffff {
+                    return None;
+                }
+                out.push(wire::header_request(self.channel, &self.shared.me()))?;
+                Some(Some(remote))
+            }
+            (Opening::Call(_), Message::Peers(peers)) => {
+                // Instead of an accept, a peer list is a refusal.
+                let peers = peers.iter().take(MAX_RECEIVED_LIST).collect();
+                self.emit(Event::Peers(peers)).await;
+                None
+            }
+            (
+                Opening::Answer { from, full },
+                Message::Connect {
+                    channel,
+                    from: claimed,
+                },
+            ) => {
+                out.key = wire::scramble_key(claimed.internal_port);
+                if *channel != self.channel {
+                    out.push(wire::deny_other_channel())?;
+                    return None;
+                }
+                if full {
+                    out.push(self.peer_list(wire::MAX_LISTED))?;
+                    return None;
+                }
+                let me = self.shared.me();
+                out.push(wire::accept(self.channel, &me))?;
+                // A player takes a list for a refusal until it has seen a map.
+                if let Some(map) = self.shared.map(self.channel, self.seen_as) {
+                    out.push(map)?;
+                    out.mapped = true;
+                    out.push(self.peer_list(LIST_ON_ACCEPT))?;
+                }
+                if self.shared.header().is_none() {
+                    out.push(wire::header_request(self.channel, &me))?;
+                }
+                // Others get the address that the connection came from, whatever it claims.
+                let port = match claimed.external.port() {
+                    0 => from.port(),
+                    port => port,
+                };
+                Some(Some(PeerRecord {
+                    external: SocketAddrV4::new(*from.ip(), port),
+                    ..*claimed
+                }))
+            }
+            (Opening::Call(_), Message::Deny { .. } | Message::Quit) => None,
+            (Opening::Call(_), _) => Some(None),
+            // Without an introduction there is no key to answer with.
+            (Opening::Answer { .. }, _) => None,
+        }
+    }
+
+    /// Answer a request, if the message is one.
+    fn answer(&self, message: &Message, out: &mut Outbox) -> Option<()> {
+        match message {
+            Message::HeaderWanted => match self.shared.header() {
+                Some(header) => out.push(header),
+                None => Some(()),
+            },
+            Message::MapWanted => match self.shared.map(self.channel, self.seen_as) {
+                Some(map) => out.push(map),
+                None => Some(()),
+            },
+            Message::PeersWanted => out.push(self.peer_list(wire::MAX_LISTED)),
+            Message::StatisticsWanted => out.push(self.shared.statistics(self.channel)),
+            Message::BlocksWanted(wanted) => {
+                out.drop_before(wanted.window_start);
+                let mut declined = 0;
+                for id in wanted.blocks() {
+                    if out.uploads.iter().any(|(queued, _)| *queued == id) {
+                        continue;
+                    }
+                    match self.shared.block(id) {
+                        Some(media) if out.uploads.len() < MAX_UPLOADS => {
+                            out.uploads.push_back((id, media));
+                        }
+                        // The rest of an absurd request goes unanswered.
+                        _ if declined < MAX_UPLOADS => {
+                            declined += 1;
+                            out.push(wire::unavailable(id))?;
+                        }
+                        _ => break,
+                    }
+                }
+                Some(())
+            }
+            _ => Some(()),
+        }
+    }
+
+    fn peer_list(&self, most: usize) -> Vec<u8> {
+        self.shared.peer_list(self.channel, self.key, most)
     }
 
     async fn emit(&self, event: Event) -> Option<()> {
         self.events.send((self.key, event)).await.ok()
     }
-
-    async fn send(&self, stream: &mut Box<dyn PeerStream>, mut message: Vec<u8>) -> Option<()> {
-        wire::scramble(&mut message, wire::scramble_key(self.remote.internal_port));
-        timeout(WRITE_TIMEOUT, stream.write_all(&message))
-            .await
-            .ok()?
-            .ok()
-    }
 }
 
-/// Rebuilds requested blocks. TCP keeps a block's fragments in order, so each fragment must
+/// Rebuilds requested blocks. Every transport keeps a block's fragments in order, so each fragment must
 /// start exactly where the last one ended; anything else is a protocol error. Memory therefore
 /// follows bytes received, never an advertised size.
 #[derive(Default)]
@@ -319,6 +594,54 @@ mod tests {
         assert!(!window.has(0) && !window.has(u32::MAX - 2));
         assert!(window.has(u32::MAX));
         assert_eq!(window.available().count(), 0, "reserved ids");
+    }
+
+    /// Players take a peer list for a refusal unless a map came first.
+    #[tokio::test(start_paused = true)]
+    async fn greets_a_caller_with_the_map_before_the_list() {
+        let identity = |last: u8| wire::Identity {
+            peer_id: [last; 8],
+            user_id: [0; 8],
+            ip: [10, 0, 0, last].into(),
+            port: 5000 + u16::from(last),
+            external: SocketAddrV4::new([198, 51, 100, last].into(), 4000),
+            link_type: wire::LINK_NAT,
+        };
+        let shared = Arc::new(Shared::new(identity(1), None));
+        shared.set_window(1000, 112);
+        let (events, mut incoming) = mpsc::channel(8);
+        let (_requests, receiver) = mpsc::channel(1);
+        let session = Session {
+            key: 1,
+            channel: 11,
+            shared,
+            opening: Opening::Answer {
+                from: SocketAddrV4::new([203, 0, 113, 9].into(), 4100),
+                full: false,
+            },
+            room: TCP_MESSAGE,
+            seen_as: None,
+            events,
+            requests: receiver,
+        };
+        let (mut caller, ours) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(session.run(Box::new(ours)));
+        let mut hello = wire::connect(11, &identity(2));
+        wire::scramble(&mut hello, wire::scramble_key(5001));
+        caller.write_all(&hello).await.unwrap();
+        let mut kinds = Vec::new();
+        for _ in 0..4 {
+            let len = caller.read_u16().await.unwrap();
+            let mut body = vec![0; usize::from(len) - 2];
+            caller.read_exact(&mut body).await.unwrap();
+            kinds.push(body[1] ^ wire::scramble_key(5002));
+        }
+        assert_eq!(kinds, [0x01, 0x29, 0x16, 0x1c]);
+        // Others are told where the connection came from, not what the caller claims.
+        let Some((1, Event::Accepted(record))) = incoming.recv().await else {
+            panic!()
+        };
+        assert_eq!(record.external.ip().octets(), [203, 0, 113, 9]);
     }
 
     /// Receive-path throughput: `cargo test --release --locked -p tvbus

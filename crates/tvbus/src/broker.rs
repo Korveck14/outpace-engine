@@ -1,10 +1,11 @@
-//! The `new_peer` registration request and its reply.
+//! Requests to the channel's broker, and the reply to a registration.
 
 use crate::address::Address;
 use crate::crypto::BodyCipher;
-use crate::wire::{Identity, PeerRecord};
+use crate::wire::{usable, Identity, PeerRecord, Totals};
 use serde_json::{json, Value};
 use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Largest reply body a [`Transport`](crate::Transport) may return.
 pub const MAX_REPLY: usize = 1024 * 1024;
@@ -43,33 +44,73 @@ pub(crate) enum Reply {
     Malformed,
 }
 
-pub(crate) fn request(address: &Address, me: &Identity) -> HttpRequest {
+/// What a request tells the broker.
+pub(crate) enum Verb {
+    Register,
+    /// Sent once a minute. It also reports a changed address.
+    Status {
+        peers: usize,
+        uptime_secs: u64,
+        totals: Totals,
+    },
+    Leave,
+}
+
+pub(crate) fn request(address: &Address, me: &Identity, verb: &Verb) -> HttpRequest {
+    let name = match verb {
+        Verb::Register => "new_peer",
+        Verb::Status { .. } => "peer_status",
+        Verb::Leave => "del_peer",
+    };
     let url = if address.https {
-        format!("https://{}/v1/new_peer", address.host)
+        format!("https://{}/v1/{name}", address.host)
     } else {
-        format!("http://{}:{}/v1/new_peer", address.host, address.port)
+        format!("http://{}:{}/v1/{name}", address.host, address.port)
     };
     let seed = hex(&me.peer_id);
-    // The fields a live broker accepted. The minimum set is unknown.
-    let fields = json!({
+    let mut fields = json!({
         "protocol_version": "1",
         "channel_id": address.channel.to_string(),
         "user_id": hex(&me.user_id),
         "peer_id": &seed,
         "peer_version": crate::wire::VERSION.to_string(),
-        "role": "peer",
-        "external_ip": me.ip.to_string(),
-        "external_port": me.port.to_string(),
-        "internal_ip": me.ip.to_string(),
-        "internal_port": me.port.to_string(),
-        "link_type": crate::wire::LINK_TCP_ONLY.to_string(),
-        "mk_cache": "",
-        "cdn_first": "0",
-        "app_name": "tvbus",
-        "partner_no": "0",
-        "device_brand": "generic",
-        "device_model": "probe",
     });
+    let mut add = |name: &str, value: String| fields[name] = Value::String(value);
+    if !matches!(verb, Verb::Leave) {
+        // The fields a live broker accepted. The minimum set is unknown.
+        for (name, value) in [("role", "peer"), ("app_name", "tvbus"), ("partner_no", "0")] {
+            add(name, value.to_owned());
+        }
+        add("device_brand", "generic".to_owned());
+        add("device_model", "probe".to_owned());
+        add("external_ip", me.external.ip().to_string());
+        add("external_port", me.external.port().to_string());
+        add("link_type", me.link_type.to_string());
+    }
+    match verb {
+        Verb::Register => {
+            add("internal_ip", me.ip.to_string());
+            add("internal_port", me.port.to_string());
+            add("mk_cache", String::new());
+            add("cdn_first", "0".to_owned());
+        }
+        Verb::Status {
+            peers,
+            uptime_secs,
+            totals,
+        } => {
+            add("peers", peers.to_string());
+            add("download_rate", totals.download_rate.to_string());
+            add("upload_rate", totals.upload_rate.to_string());
+            add("download_total", totals.downloaded.to_string());
+            add("upload_total", totals.uploaded.to_string());
+            add("download_bandwidth", totals.peak_download_rate.to_string());
+            add("upload_bandwidth", totals.peak_upload_rate.to_string());
+            add("buffer", totals.buffered_blocks.to_string());
+            add("lifetime", uptime_secs.to_string());
+        }
+        Verb::Leave => {}
+    }
     let mut body = fields.to_string().into_bytes();
     body.resize(body.len().next_multiple_of(8), 0);
     BodyCipher::new(me.peer_id).encrypt(&mut body);
@@ -136,12 +177,18 @@ fn peer(value: &Value) -> Option<PeerRecord> {
     if id.len() != 16 {
         return None;
     }
-    let ip = |name: &str| value[name].as_str()?.parse().ok();
+    let address = |ip: &str, port: &str| -> Option<SocketAddrV4> {
+        let ip = value[ip].as_str()?.parse().ok()?;
+        Some(SocketAddrV4::new(ip, number(&value[port])?))
+    };
+    let internal = value["internal_ip"].as_str().and_then(|ip| ip.parse().ok());
     Some(PeerRecord {
         id: u64::from_str_radix(id, 16).ok()?.to_be_bytes(),
-        external: std::net::SocketAddrV4::new(ip("external_ip")?, number(&value["external_port"])?),
+        external: address("external_ip", "external_port")?,
+        internal_ip: internal.unwrap_or(Ipv4Addr::UNSPECIFIED),
         internal_port: number(&value["internal_port"])?,
         link_type: number(&value["link_type"])?,
+        relay: address("sn_ip", "sn_port").filter(|relay| usable(*relay)),
     })
 }
 
@@ -179,6 +226,8 @@ mod tests {
             user_id: [0xaa, 0xbb, 0, 0, 0, 0, 0, 0],
             ip: [10, 0, 0, 2].into(),
             port: 5000,
+            external: "192.0.2.10:4000".parse().unwrap(),
+            link_type: 82,
         }
     }
 
@@ -189,7 +238,7 @@ mod tests {
     #[test]
     fn request_is_padded_encrypted_and_seeded() {
         let mut address: Address = "sop://broker.example:8080/11".parse().unwrap();
-        let sent = request(&address, &me());
+        let sent = request(&address, &me(), &Verb::Register);
         assert_eq!(sent.url, "http://broker.example:8080/v1/new_peer");
         assert!(sent
             .headers
@@ -201,20 +250,27 @@ mod tests {
         let json: Value = serde_json::from_slice(&body[..end]).unwrap();
         assert_eq!(json["channel_id"], "11");
         assert_eq!(json["link_type"], "82");
+        assert_eq!(
+            (&json["external_port"], &json["internal_port"]),
+            (&json!("4000"), &json!("5000"))
+        );
         assert!(json.as_object().unwrap().values().all(Value::is_string));
 
         address.https = true;
         address.alternate_seed = true;
-        let sent = request(&address, &me());
+        let sent = request(&address, &me(), &Verb::Register);
         assert_eq!(sent.url, "https://broker.example/v1/new_peer");
         assert!(sent.headers.iter().any(|(k, _)| *k == "X-Message-Seed-1"));
+
+        let sent = request(&address, &me(), &Verb::Leave);
+        assert_eq!(sent.url, "https://broker.example/v1/del_peer");
     }
 
     #[test]
     fn reads_peers_and_skips_malformed_entries() {
         let good = json!({"peer_id": "1112131415161718", "external_ip": "192.0.2.30",
             "external_port": "4100", "internal_ip": "198.51.100.40", "internal_port": "5100",
-            "link_type": 18});
+            "link_type": 18, "sn_ip": "192.0.2.40", "sn_port": "6000"});
         let mut bad = good.clone();
         bad["external_port"] = json!("70000");
         let reply = parse(
@@ -228,6 +284,7 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].external, "192.0.2.30:4100".parse().unwrap());
         assert_eq!((peers[0].internal_port, peers[0].link_type), (5100, 18));
+        assert_eq!(peers[0].relay, Some("192.0.2.40:6000".parse().unwrap()));
     }
 
     #[test]
