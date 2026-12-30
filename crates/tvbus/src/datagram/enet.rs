@@ -698,6 +698,10 @@ impl Protocol for Enet {
         }
     }
 
+    fn end_all(&mut self) {
+        self.slots.iter_mut().flatten().for_each(Peer::end);
+    }
+
     fn receive(&mut self, now: Millis, from: SocketAddrV4, datagram: &mut [u8]) {
         let Some((header, mut rest)) = datagram.split_first_chunk::<PACKET_HEADER>() else {
             return;

@@ -501,6 +501,10 @@ impl Protocol for Kcp {
         peer.discard();
     }
 
+    fn end_all(&mut self) {
+        self.slots.iter_mut().flatten().for_each(Peer::end);
+    }
+
     fn receive(&mut self, now: Millis, from: SocketAddrV4, datagram: &mut [u8]) {
         if let Ok(message) = <&[u8; 16]>::try_from(&*datagram) {
             let (mark, address) = (&message[..4], address_at(message, 6));

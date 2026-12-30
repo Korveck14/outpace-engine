@@ -111,6 +111,8 @@ pub(crate) struct Session {
     pub key: u64,
     pub channel: u32,
     pub shared: Arc<Shared>,
+    /// Who we are to this peer, which has to fit the route that the connection took.
+    pub me: Identity,
     pub opening: Opening,
     /// The largest message the transport carries whole.
     pub room: usize,
@@ -245,7 +247,7 @@ impl Session {
             mapped: false,
             unserved: None,
         };
-        let me = self.shared.me();
+        let me = self.me;
         // Whatever ended it, the scheduler treats every peer failure the same way.
         let _ = self.drive(&me, &mut reader, &mut writer, &mut out).await;
         let _ = timeout(Duration::from_secs(1), async {
@@ -644,6 +646,7 @@ mod tests {
             key: 1,
             channel: 11,
             shared,
+            me: identity(1),
             opening: Opening::Answer {
                 from: SocketAddrV4::new([203, 0, 113, 9].into(), 4100),
                 full: false,

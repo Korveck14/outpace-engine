@@ -456,13 +456,18 @@ async fn a_proxy_that_takes_over_hides_the_learned_address() {
     let first = watch(first);
     sleep(Duration::from_secs(5)).await;
     let broker = only(&lan, [198, 51, 100, 1], 81, 1);
-    let second = watch(join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await);
+    let second = join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await;
+    let stats = second.stats();
+    let second = watch(second);
     sleep(Duration::from_secs(70)).await;
+    assert_eq!(stats.snapshot().peers, 2);
     let status = || broker.reports.lock().unwrap().last().unwrap().1.clone();
     assert_eq!(status()["external_ip"], "198.51.100.2");
     let before = status()["peer_id"].clone();
     lan.proxied.store(true, Relaxed);
-    sleep(Duration::from_secs(61)).await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(stats.snapshot().peers, 1, "the one over UDP is gone");
+    sleep(Duration::from_secs(60)).await;
     assert!(!status().to_string().contains("198.51.100.2"));
     assert_ne!(status()["peer_id"], before);
     second.abort();
@@ -472,18 +477,22 @@ async fn a_proxy_that_takes_over_hides_the_learned_address() {
 /// The proxy may take over after a request was written and before it is sent.
 #[tokio::test(start_paused = true)]
 async fn a_request_for_a_direct_connection_never_uses_the_proxy() {
-    // The first request is redirected, and the proxy takes over during the second.
-    for (at, identities) in [(1, 1), (2, 2)] {
+    // Every request but the last is redirected. The proxy takes over during request `at`, and
+    // the repeated request is no redirect, so three of them are still allowed.
+    for (redirects, at, identities) in [(1, 1, 1), (1, 2, 2), (3, 4, 2)] {
         let lan = Arc::new(Lan::default());
         lan.proxied_at.store(at, Relaxed);
         let source = fake(vec![Script::default()]);
         let redirect = json!({"result_code": "-111",
             "redirect_url": format!("sop://other.example:80/{CHANNEL}")});
-        source.replies.lock().unwrap().insert(0, redirect);
+        for _ in 0..redirects {
+            let mut replies = source.replies.lock().unwrap();
+            replies.insert(0, redirect.clone());
+        }
         let mut stream = join(&lan, [198, 51, 100, 1], &source, false, upload(2)).await;
         assert_consecutive(&read(&mut stream, 5).await);
         let sent = source.registrations.lock().unwrap().clone();
-        assert_eq!(sent.len(), 2, "each step was accepted once");
+        assert_eq!(sent.len(), redirects + 1, "each step was accepted once");
         let mut ids: Vec<_> = sent
             .iter()
             .map(|sent| sent["peer_id"].to_string())
@@ -491,4 +500,18 @@ async fn a_request_for_a_direct_connection_never_uses_the_proxy() {
         ids.dedup();
         assert_eq!(ids.len(), identities);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_connection_never_shows_the_proxied_identity() {
+    let lan = Arc::new(Lan::default());
+    lan.proxied_by_dial.store(true, Relaxed);
+    let source = fake(vec![Script::default()]);
+    let mut stream = join(&lan, [198, 51, 100, 1], &source, false, upload(2)).await;
+    sleep(Duration::from_secs(5)).await;
+    let count = |count: &std::sync::atomic::AtomicUsize| count.load(Relaxed);
+    assert_eq!((count(&source.dials), count(&source.live)), (1, 0));
+    // The next attempt goes through the proxy.
+    assert_consecutive(&read(&mut stream, 5).await);
+    assert_eq!(count(&source.live), 1);
 }

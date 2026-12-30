@@ -181,6 +181,8 @@ pub struct Lan {
     /// The proxy takes over during this request to a broker, counted from one, if not zero.
     pub proxied_at: AtomicUsize,
     posts: AtomicUsize,
+    /// The proxy takes over while a client waits for its first connection.
+    pub proxied_by_dial: AtomicBool,
 }
 
 impl Lan {
@@ -277,7 +279,11 @@ impl Transport for Node {
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>> {
         let listener = self.lan.listeners.lock().unwrap().get(&peer).cloned();
         let Some(listener) = listener else {
-            return self.others.dial(peer).await;
+            let stream = self.others.dial(peer).await;
+            if self.lan.proxied_by_dial.load(Relaxed) {
+                self.lan.proxied.store(true, Relaxed);
+            }
+            return stream;
         };
         let (ours, theirs) = tokio::io::duplex(8192);
         let from = SocketAddrV4::new(self.ip.into(), 50_000);

@@ -46,7 +46,8 @@ fn provider(fake: Arc<Fake>) -> TvbusProvider {
     };
     let config = Config::default();
     let seeding = seeding(&config);
-    TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1, seeding)
+    let transport = Box::new(move || fake.clone() as Arc<dyn Transport>);
+    TvbusProvider::with_transport(transport, watch::channel(Arc::new(policy)).1, seeding)
 }
 
 fn first_id(chunk: &[u8]) -> u32 {
@@ -231,8 +232,7 @@ async fn the_engine_transport_refuses_private_brokers_and_peers() {
         peer_listen: "127.0.0.1:0".parse().unwrap(),
         ..Config::default()
     };
-    let settings = InboundSettings::from_config(&config);
-    let transport = EngineTransport { settings };
+    let transport = EngineTransport::new(&InboundSettings::from_config(&config));
     let request = HttpRequest {
         url: "http://127.0.0.1:9/v1/new_peer".into(),
         headers: vec![],
@@ -308,10 +308,12 @@ async fn open_channels_follow_inbound_changes() {
     assert_eq!(*limit.borrow(), 0);
 
     // An IPv6 address must not turn into every IPv4 address.
-    let transport = EngineTransport { settings };
+    let transport = EngineTransport::new(&settings);
     assert!(transport.bind_udp().await.is_err());
     assert!(transport.listen(0).await.is_err());
     config.peer_listen = "[::]:8621".parse().unwrap();
-    transport.settings.set_listener(&config);
-    assert!(transport.bind_udp().await.is_ok());
+    settings.set_listener(&config);
+    assert!(EngineTransport::new(&settings).bind_udp().await.is_ok());
+    // A channel that is already open keeps all its sockets on one address.
+    assert!(transport.bind_udp().await.is_err());
 }

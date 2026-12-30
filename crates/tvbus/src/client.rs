@@ -246,12 +246,14 @@ async fn register(
     transport: &dyn Transport,
     shared: &Shared,
 ) -> Result<Registration, OpenError> {
-    for _ in 0..=MAX_REDIRECTS {
+    let mut redirects = 0;
+    loop {
         // A proxy may take over at any time, and then we are someone else.
         let (me, direct) = shared.identity();
         let request = broker::request(&address, &me, direct, &Verb::Register);
         let reply = match transport.post(request).await {
             Ok(reply) => reply,
+            // At most once, because the next identity is not a direct one.
             Err(_) if direct && !transport.is_direct() => continue,
             Err(error) => return Err(OpenError::Transport(error.kind())),
         };
@@ -267,6 +269,10 @@ async fn register(
                 })
             }
             Reply::Redirect(target) => {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return Err(OpenError::Redirect);
+                }
                 address = target.parse().map_err(|_| OpenError::Redirect)?;
             }
             Reply::Refused(OFFLINE) => return Err(OpenError::Offline),
@@ -274,5 +280,4 @@ async fn register(
             Reply::Malformed => return Err(OpenError::MalformedReply),
         }
     }
-    Err(OpenError::Redirect)
 }

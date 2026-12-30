@@ -43,13 +43,20 @@ const MAX_INBOUND: usize = 64;
 /// The engine's rules: its proxy, bundled TLS roots, no redirects, and public addresses only.
 /// Without UDP through proxies, an active proxy leaves only TCP.
 struct EngineTransport {
-    settings: Arc<InboundSettings>,
+    /// The local address for peer sockets, or `None` for one that only IPv6 could use. A
+    /// channel keeps the one it started with, so that all its sockets share it.
+    bind: Option<Ipv4Addr>,
 }
 
 impl EngineTransport {
+    fn new(settings: &InboundSettings) -> Self {
+        let bind = settings.bind_address();
+        Self { bind }
+    }
+
     /// The address for a socket that peers use directly.
     fn direct_address(&self) -> io::Result<Ipv4Addr> {
-        let address = self.settings.bind_address().filter(|_| self.is_direct());
+        let address = self.bind.filter(|_| self.is_direct());
         address.ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 }
@@ -206,7 +213,7 @@ impl InboundSettings {
         });
     }
 
-    /// The local address for peer sockets, or `None` for one that only IPv6 could use.
+    /// See [`EngineTransport::bind`].
     fn bind_address(&self) -> Option<Ipv4Addr> {
         match self.state.lock().unwrap().listen {
             IpAddr::V4(ip) => Some(ip),
@@ -258,8 +265,11 @@ impl Seeding {
     }
 }
 
+/// Makes the transport for one channel.
+type NewTransport = Box<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
+
 pub struct TvbusProvider {
-    transport: Arc<dyn Transport>,
+    transport: NewTransport,
     session_policy: watch::Receiver<Arc<SessionPolicy>>,
     seeding: Seeding,
 }
@@ -271,15 +281,13 @@ impl TvbusProvider {
         inbound: Arc<InboundSettings>,
         session_policy: watch::Receiver<Arc<SessionPolicy>>,
     ) -> Self {
-        let transport = Arc::new(EngineTransport {
-            settings: inbound.clone(),
-        });
-        let seeding = Seeding::new(config, store, inbound);
+        let seeding = Seeding::new(config, store, inbound.clone());
+        let transport: NewTransport = Box::new(move || Arc::new(EngineTransport::new(&inbound)));
         Self::with_transport(transport, session_policy, seeding)
     }
 
     pub(crate) fn with_transport(
-        transport: Arc<dyn Transport>,
+        transport: NewTransport,
         session_policy: watch::Receiver<Arc<SessionPolicy>>,
         seeding: Seeding,
     ) -> Self {
@@ -353,7 +361,7 @@ impl StreamProvider for TvbusProvider {
             behind: Duration::from_millis(startup.target_ms) + START_MARGIN,
             upload: self.seeding.upload(),
         };
-        let stream = tvbus::open(&address, self.transport.clone(), options)
+        let stream = tvbus::open(&address, (self.transport)(), options)
             .await
             .map_err(|error| {
                 crate::alog!("[tvbus] start failed: {error}");

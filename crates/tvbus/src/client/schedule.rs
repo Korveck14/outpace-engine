@@ -6,7 +6,7 @@ use crate::broker::{self, Verb};
 use crate::datagram::{kcp::Kcp, Host, MAX_MESSAGE};
 use crate::peer::{Event, Opening, Request, Session, Window, TCP_MESSAGE};
 use crate::shared::Shared;
-use crate::wire::{self, Datagrams, PeerRecord, RESERVED_BLOCKS};
+use crate::wire::{self, Datagrams, Identity, PeerRecord, RESERVED_BLOCKS};
 use crate::{Listener, PeerStream, Transport};
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashMap};
@@ -535,8 +535,11 @@ impl Scheduler {
     /// Apply changes that the caller made to the transport and the inbound limit.
     fn follow_policy(&mut self) {
         if self.sockets.enet.is_some() && !self.transport.is_direct() {
-            self.sockets.enet = None;
-            self.kcp = Arc::default();
+            let kcp = std::mem::take(&mut self.kcp);
+            let kcp = kcp.get().cloned().flatten();
+            for host in [self.sockets.enet.take(), kcp].into_iter().flatten() {
+                host.stop();
+            }
         }
         let limit = self.inbound_limit();
         if limit == self.max_inbound {
@@ -709,10 +712,17 @@ impl Scheduler {
         let session = self.session(key, Opening::Call(remote), None);
         let (transport, events) = (self.transport.clone(), self.events.clone());
         let (enet, kcp) = (self.sockets.enet.clone(), self.kcp.clone());
+        let shared = self.shared.clone();
         self.sessions.spawn(async move {
+            let (_, before) = shared.identity();
             let dialled = timeout(DIAL_TIMEOUT, dial(remote, &*transport, enet, &kcp)).await;
             if let Ok(Some(link)) = dialled {
-                session(link).await;
+                let (me, direct) = shared.identity();
+                // If a proxy took over meanwhile, this may still be a direct connection, and
+                // must not show the identity that we now use through the proxy.
+                if direct == before {
+                    session(link, me).await;
+                }
             }
             let _ = events.send((key, Event::Closed)).await;
         });
@@ -723,8 +733,10 @@ impl Scheduler {
         let inbound = || self.peers.values().filter_map(|peer| peer.from);
         // It may have changed since this caller was queued.
         let most = self.max_inbound.min(self.inbound_limit());
+        let (me, direct) = self.shared.identity();
         let same = inbound().filter(|other| other.ip() == from.ip()).count();
-        if most == 0 || inbound().count() >= most + MAX_TURNED_AWAY || same >= MAX_INBOUND_PER_IP {
+        let crowded = inbound().count() >= most + MAX_TURNED_AWAY || same >= MAX_INBOUND_PER_IP;
+        if most == 0 || crowded || !direct {
             return;
         }
         let full = inbound().count() >= most;
@@ -733,7 +745,7 @@ impl Scheduler {
         let session = self.session(key, Opening::Answer { from, full }, Some(from));
         let events = self.events.clone();
         self.sessions.spawn(async move {
-            session(link).await;
+            session(link, me).await;
             let _ = events.send((key, Event::Closed)).await;
         });
     }
@@ -744,7 +756,7 @@ impl Scheduler {
         key: u64,
         opening: Opening,
         from: Option<SocketAddrV4>,
-    ) -> impl FnOnce(Link) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send {
+    ) -> impl FnOnce(Link, Identity) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send {
         let (requests, receiver) = mpsc::channel(REQUESTS_PER_PEER);
         self.peers.insert(
             key,
@@ -763,11 +775,12 @@ impl Scheduler {
             self.shared.clone(),
             self.events.clone(),
         );
-        move |link: Link| {
+        move |link: Link, me: Identity| {
             let session = Session {
                 key,
                 channel,
                 shared,
+                me,
                 opening,
                 room: link.room,
                 seen_as: link.seen_as,
@@ -969,7 +982,6 @@ async fn dial(
 mod tests {
     use super::*;
     use crate::testing::fake;
-    use crate::wire::Identity;
 
     fn scheduler() -> Scheduler {
         let transport = fake(vec![]);

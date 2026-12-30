@@ -975,11 +975,15 @@ async fn play_tvbus(
         std::io::Error::other(e.to_string())
     })?;
     let written = tokio::select! {
-        written = write_live(&mut *source) => written,
-        () = crate::runtime::interrupted() => Ok(()),
+        written = write_live(&mut *source) => Some(written),
+        () = crate::runtime::interrupted() => None,
     };
     // Tell the peers and the broker, even if the reader has gone.
     source.shutdown().await;
+    let Some(written) = written else {
+        // Returning would wait for a write to stdout, and its reader may have stopped.
+        std::process::exit(0);
+    };
     Ok(written?)
 }
 

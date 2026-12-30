@@ -127,6 +127,8 @@ pub(crate) trait Protocol: Send + 'static {
     /// Close, and drop all received data. What still arrives is acknowledged and ignored, so
     /// that the peer can finish too.
     fn release(&mut self, now: Millis, slot: usize);
+    /// End every connection, because nothing will be sent or received any more.
+    fn end_all(&mut self);
     fn receive(&mut self, now: Millis, from: SocketAddrV4, datagram: &mut [u8]);
     /// Write the next datagram to send, if any is due.
     fn transmit(&mut self, now: Millis, out: &mut Vec<u8>) -> Option<SocketAddrV4>;
@@ -172,14 +174,25 @@ impl Shared {
 #[derive(Clone)]
 pub(crate) struct Host {
     shared: Arc<Shared>,
-    _driver: Arc<Driver>,
+    driver: Arc<Driver>,
 }
 
-struct Driver(JoinHandle<()>);
+struct Driver {
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+impl Driver {
+    fn stop(&self) {
+        self.task.abort();
+        self.shared.lock().end_all();
+    }
+}
 
 impl Drop for Driver {
+    /// Nothing moves without the task, so whoever still uses a connection has to know.
     fn drop(&mut self) {
-        self.0.abort();
+        self.stop();
     }
 }
 
@@ -198,10 +211,13 @@ impl Host {
             changed: Notify::new(),
             epoch: Instant::now(),
         });
-        let driver = tokio::spawn(drive(shared.clone(), socket, accepted));
+        let driver = Driver {
+            shared: shared.clone(),
+            task: tokio::spawn(drive(shared.clone(), socket, accepted)),
+        };
         Self {
             shared,
-            _driver: Arc::new(Driver(driver)),
+            driver: Arc::new(driver),
         }
     }
 
@@ -230,6 +246,11 @@ impl Host {
         })
         .await?;
         Ok(connection)
+    }
+
+    /// End every connection at once, without goodbyes, whoever else still holds the host.
+    pub fn stop(&self) {
+        self.driver.stop();
     }
 
     pub fn set_max_inbound(&self, most: usize) {
