@@ -29,9 +29,8 @@ const MAX_RETRY_SHIFT: u32 = 4;
 const REGISTER_INTERVAL: Duration = Duration::from_secs(20);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-/// How far behind the newest block to start.
-const START_BEHIND_MS: u32 = 15_000;
-const START_BEHIND_BLOCKS: u32 = 30;
+/// Assumed until the channel reports its interval.
+const DEFAULT_BLOCK_MS: u32 = 500;
 /// Blocks requested or held beyond the next one to output.
 const LOOKAHEAD: u32 = 16;
 const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
@@ -66,6 +65,7 @@ struct Peer {
 }
 
 pub(super) struct Scheduler {
+    behind: Duration,
     address: Address,
     transport: Arc<dyn Transport>,
     me: Identity,
@@ -99,10 +99,12 @@ impl Scheduler {
         me: Identity,
         output: mpsc::Sender<Block>,
         stats: Arc<SharedStats>,
+        behind: Duration,
     ) -> Self {
         let now = Instant::now();
         let (events, incoming) = mpsc::channel(64);
         let mut scheduler = Self {
+            behind,
             address: registration.address,
             transport,
             me,
@@ -478,16 +480,16 @@ impl Scheduler {
         self.assigned.retain(|id, _| *id >= keep);
     }
 
-    /// A little behind the newest block, on a keyframe if one is flagged before that point.
+    /// `behind` the newest block, on a keyframe if one is flagged before that point. The oldest
+    /// quarter of the window is left alone, because peers are about to drop it.
     fn choose_start(&self) -> Option<u32> {
-        let behind = self
-            .block_ms
-            .map_or(START_BEHIND_BLOCKS, |ms| START_BEHIND_MS.div_ceil(ms))
-            as usize;
+        let block_ms = self.block_ms.unwrap_or(DEFAULT_BLOCK_MS);
+        let behind = self.behind.as_millis().div_ceil(block_ms.into());
+        let behind = usize::try_from(behind).unwrap_or(usize::MAX);
         self.windows()
             .filter_map(|window| {
                 let count = window.available().count();
-                let target = count.checked_sub(1)?.saturating_sub(behind).max(count / 2);
+                let target = count.checked_sub(1)?.saturating_sub(behind).max(count / 4);
                 let (fallback, _) = window.available().nth(target)?;
                 let keyframe = window
                     .available()

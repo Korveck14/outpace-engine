@@ -65,6 +65,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_ENABLE_INBOUND`](Configuration#seeding-and-inbound-peers) | `peer.inbound.enabled` | `true` | all | Accept inbound peers and announce to trackers and the DHT. |
 | [`OUTPACE_ENABLE_PORT_MAPPING`](Configuration#nat-and-port-mapping) | `peer.port_mapping.enabled` | `false` | all | Ask the router to open the peer port with UPnP or NAT-PMP. |
 | [`OUTPACE_ENABLE_SEEDING`](Configuration#seeding-and-inbound-peers) | `peer.seeding.enabled` | `true` | all | Upload to the peers you download from. |
+| [`OUTPACE_ENABLE_TVBUS`](Configuration#tvbus) | `tvbus.enabled` | `false` | edge | Play public [TVBus](TVBus) channels. Experimental. |
 | [`OUTPACE_EXPERIMENTAL_ACE_COMPAT`](Configuration#acestream-compatibility-api) | `compat.enabled` | unset | all | Deprecated name for `OUTPACE_ACE_COMPAT`. |
 | [`OUTPACE_FFMPEG_PATH`](Configuration#audio-normalisation) | `stream.audio.ffmpeg_path` | `ffmpeg` | all | FFmpeg executable, used only for audio normalisation. |
 | [`OUTPACE_HISTORY_BYTES`](Configuration#timeshift) | `stream.hls.history.max_bytes` | 128 MiB | all | Timeshift memory per source. |

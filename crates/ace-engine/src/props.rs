@@ -1147,7 +1147,7 @@ props! {
         doc: "Give every broadcast a self-certifying `key:` name.",
     }
 
-    // support, cast, proxy, private, diagnostics
+    // support, cast, tvbus, proxy, private, diagnostics
     SUPPORT_SOURCES {
         path: "support.sources",
         env: "OUTPACE_SUPPORT_SOURCES",
@@ -1167,6 +1167,16 @@ props! {
         default: Fixed(Value::Bool(false)),
         get: |c| Value::Bool(c.enable_cast),
         doc: "Serve the DLNA/UPnP casting routes.",
+    }
+    TVBUS_ENABLED {
+        path: "tvbus.enabled",
+        env: "OUTPACE_ENABLE_TVBUS",
+        ty: Type::Bool,
+        apply: Restart,
+        flags: NONE,
+        default: Fixed(Value::Bool(false)),
+        get: |c| Value::Bool(c.enable_tvbus),
+        doc: "Play public TVBus channels.",
     }
     PROXY_URL {
         path: "proxy.url",

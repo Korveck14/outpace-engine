@@ -159,7 +159,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Encode a broker reply the way a real broker does.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_reply(json: &Value, peer_id: [u8; 8]) -> Vec<u8> {
     use std::io::Write;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());

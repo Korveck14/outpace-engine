@@ -598,6 +598,23 @@ pub async fn connect_peer(endpoint: SocketAddrV4) -> ace_peer::Result<PeerSessio
     connect_proxied_peer(i, endpoint).await
 }
 
+/// Dial a peer of another network, whose address came from an untrusted broker or peer. The
+/// HTTP fetchers' address denylist applies. The caller bounds the time.
+pub async fn connect_untrusted_peer(endpoint: SocketAddrV4) -> std::io::Result<TcpStream> {
+    if !crate::http_fetch::is_safe_ip(&IpAddr::V4(*endpoint.ip())) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let stream = match active_installed() {
+        Some(i) => {
+            let target = TargetAddr::Ip(SocketAddr::V4(endpoint));
+            Box::pin(proxied(i, target, HANDSHAKE_TIMEOUT)).await?
+        }
+        None => TcpStream::connect(endpoint).await?,
+    };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// Dial `host:port` for an HTTP request. Through the proxy a host name is resolved remotely.
 pub(crate) async fn connect_host(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let Some(i) = active_installed() else {
@@ -816,6 +833,17 @@ mod tests {
                 TargetAddr::Ip("[2001:db8::10]:8082".parse().unwrap()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn untrusted_peers_must_have_public_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1"] {
+            let peer = SocketAddrV4::new(ip.parse().unwrap(), port);
+            let error = connect_untrusted_peer(peer).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{ip}");
+        }
     }
 
     #[tokio::test]

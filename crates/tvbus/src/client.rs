@@ -13,6 +13,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -176,15 +177,20 @@ struct Registration {
 
 /// Register with the channel's broker and start fetching. Returns once the broker has accepted;
 /// media arrives through [`MediaStream::next`]. Must be called within a Tokio runtime.
+///
+/// Playback starts about `behind` the newest block, so that much media can arrive at once. It
+/// starts closer when the channel's window is too short to stay that far back safely.
 pub async fn open(
     address: &Address,
     transport: Arc<dyn Transport>,
+    behind: Duration,
 ) -> Result<MediaStream, OpenError> {
     let me = identity();
     let registration = register(address.clone(), &*transport, &me).await?;
     let stats = StatsHandle(Arc::default());
     let (output, blocks) = mpsc::channel(OUTPUT_BLOCKS);
-    let scheduler = schedule::Scheduler::new(registration, transport, me, output, stats.0.clone());
+    let scheduler =
+        schedule::Scheduler::new(registration, transport, me, output, stats.0.clone(), behind);
     Ok(MediaStream {
         blocks,
         stats,

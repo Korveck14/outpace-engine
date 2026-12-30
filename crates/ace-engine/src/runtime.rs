@@ -425,6 +425,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     bool_env_override(&mut config.hls_as_ts, &props::STREAM_ORIGIN_HLS_AS_TS)?;
     bool_env_override(&mut config.metrics, &props::DIAGNOSTICS_METRICS_ENABLED)?;
     bool_env_override(&mut config.enable_cast, &props::CAST_ENABLED)?;
+    bool_env_override(&mut config.enable_tvbus, &props::TVBUS_ENABLED)?;
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts =
         catalog_hosts_from_env(config_env::var(props::DISCOVERY_CATALOG_HOSTS.env))?;
@@ -1159,7 +1160,7 @@ pub async fn build_runtime(
         mark_disk_cache_dir(&config.cache_dir)?;
     }
 
-    // Register enabled providers. Only "ace" exists today; the registry is the path for more.
+    // Register enabled providers: "ace", and "tvbus" when it is switched on.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
     seed_registry.set_inbound_policy(inbound_policy_from_config(&config));
     if config.adopt_inbound {
@@ -1242,6 +1243,11 @@ pub async fn build_runtime(
             crate::ace_provider::relay_key_lookup(Arc::clone(&relay_provider))
         }));
         registry.register(provider);
+    }
+    if config.enable_tvbus {
+        registry.register(Arc::new(crate::tvbus_provider::TvbusProvider::new(
+            session_policy.clone(),
+        )));
     }
     // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
     // Private mode never gets here with a relay (it is refused with the other private checks).

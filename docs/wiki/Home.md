@@ -22,9 +22,9 @@ It's a single self-contained, headless binary (or container image) for Linux, ma
 Windows and FreeBSD, with an [Android app](Android-App) for phones and TV boxes. Performance
 and efficiency are core goals: Outpace aims to start quickly, play smoothly and stay light on
 CPU and memory, and the project treats performance regressions as bugs. It never downloads or
-runs the proprietary Ace Stream engine. Ace Stream is the network
-it supports today. Outpace is an independent project, not affiliated with or endorsed by Ace
-Stream.
+runs the proprietary Ace Stream engine. Ace Stream is the main network it supports;
+[TVBus](TVBus) support is experimental and off by default. Outpace is an independent project,
+not affiliated with or endorsed by Ace Stream.
 
 New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 

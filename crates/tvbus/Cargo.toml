@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Client for public, unencrypted TVBus channels over TCP"
 
+[features]
+# Lets dependent crates' tests script a broker and peers. Never enabled in a build.
+test-support = []
+
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
