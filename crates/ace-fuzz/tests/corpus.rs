@@ -4,11 +4,12 @@ type Target = (&'static str, fn(&[u8]));
 
 #[test]
 fn replay_committed_synthetic_inputs() {
-    let targets: [Target; 4] = [
+    let targets: [Target; 5] = [
         ("metadata", ace_fuzz::metadata),
         ("peer_frames", ace_fuzz::peer_frames),
         ("peer_extensions", ace_fuzz::peer_extensions),
         ("media_resync", ace_fuzz::media_resync),
+        ("tvbus_messages", ace_fuzz::tvbus_messages),
     ];
     for (name, target) in targets {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -51,6 +52,15 @@ fn positive_controls_reach_accepted_paths() {
     assert!(ace_wire::ut_metadata::MetadataMessage::parse(message).is_some());
     let peers = include_bytes!("../corpus/peer_extensions/peer-windows");
     assert!(!ace_wire::peer_exchange::parse_peer_exchange_detailed(peers).is_empty());
+    let session = include_bytes!("../corpus/tvbus_messages/session");
+    let mut at = 0;
+    while let Ok(Some(len)) = tvbus::wire::message_len(&session[at..]) {
+        assert!(tvbus::wire::parse(&session[at..at + len]).is_ok());
+        at += len;
+    }
+    assert_eq!(at, session.len());
+    let address = include_str!("../corpus/tvbus_messages/address");
+    assert!(address.parse::<tvbus::Address>().is_ok());
     let ts = include_bytes!("../corpus/media_resync/aligned-packets");
     let output = ace_media::mpegts::TsResync::new().push(ts);
     assert!(!output.is_empty() && ace_media::mpegts::is_aligned(&output));
