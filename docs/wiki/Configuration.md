@@ -326,6 +326,12 @@ Off by default. See [Timeshift](Timeshift).
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ENABLE_CAST`<br>`cast.enabled` | `false` | boolean | 1.2.0 | `1` or `true` adds the `/cast/*` routes for DLNA/UPnP media renderers. Discovery runs only when `GET /cast/targets` is called, and its result is cached for 60 seconds. `OUTPACE_BIND` must be reachable from the renderer. See [Casting](Casting). |
 
+## Channel lists
+
+| Setting | Default | Accepted values | Avail. | Notes |
+| --- | --- | --- | --- | --- |
+| `OUTPACE_ENABLE_LISTS`<br>`lists.enabled` | `false` | boolean | main | Enable [channel lists](Channel-Lists), public HTTP(S) subscriptions and M3U exports. Incompatible with private peer mode. |
+
 ## TVBus
 
 | Setting | Default | Accepted values | Avail. | Notes |

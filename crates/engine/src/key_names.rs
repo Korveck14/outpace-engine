@@ -671,7 +671,7 @@ pub fn load_or_create_seed(data_dir: &Path) -> io::Result<[u8; 32]> {
 /// same directory. With `replace`, the file is replaced atomically. Without it, an existing
 /// file is never touched and the call fails with `AlreadyExists`: on unix the temporary file
 /// is hard-linked into place, which fails if `path` exists, so two creators cannot race.
-fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
