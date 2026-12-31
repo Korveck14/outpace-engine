@@ -694,7 +694,7 @@ async fn follow_live_session_inner(
             FollowEnd::PoolStale { stalled, lost } => {
                 peer_count.store(0, Ordering::Relaxed);
                 for &addr in &stalled {
-                    candidates.failed(addr, Instant::now());
+                    candidates.pool_lost(addr, Instant::now());
                 }
                 crate::alog!(
                     "[ace] rebuilding upstream pool: reason=PoolStale lost={lost} learned_source={} learned_pex={}",

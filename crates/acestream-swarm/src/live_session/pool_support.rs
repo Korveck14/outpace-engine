@@ -6,7 +6,7 @@ pub(super) fn record_pool_losses(
     addrs: impl IntoIterator<Item = SocketAddrV4>,
 ) {
     for addr in addrs {
-        candidates.failed(addr, Instant::now());
+        candidates.pool_lost(addr, Instant::now());
         *loss_count = loss_count.saturating_add(1);
     }
 }

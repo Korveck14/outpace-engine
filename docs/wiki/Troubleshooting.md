@@ -168,7 +168,8 @@ Check the stream's `/status` while it stalls:
   it. When no current peer is available, Outpace tries eligible referrals before waiting on
   rediscovery.
 - `redialing N recent producer(s) first` marks a rebuild after at least two upstreams that
-  were delivering media in the last 30 seconds stalled or dropped together. That usually means
+  were delivering media in the last 30 seconds stalled or dropped within two seconds of the rebuild.
+  That usually means
   their own source paused, and the same peers often serve the live edge again within a second,
   so Outpace dials them before untested referrals instead of waiting out their retry cooldown.
   It happens once per outage: a peer must deliver media again to be preferred next time.

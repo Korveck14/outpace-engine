@@ -37,9 +37,10 @@ routable destinations.
 
 A whole-pool stall is an exception to that ordering. When a `PoolStale` or
 `PeerLost` rebuild starts with at least two candidates that produced contiguous
-output in the last 30 seconds, those candidates (with at most two failures, and
+output in the last 30 seconds and stalled or left the pool in the last two
+seconds, those candidates (with at most two failures, and
 no rejection or hold) lose their failure cooldown, have their exploration count
-reset, and rank ahead of every other candidate for 10 seconds, both in the
+reset, and rank first within their exploration cohort for up to 10 seconds in the
 eligible order and in each connection wave. Without this, the stall cooldown kept
 them out of the whole rebuild round, and their admission put them behind every
 untouched referral; on a live swarm whose two live-edge peers dropped together,
