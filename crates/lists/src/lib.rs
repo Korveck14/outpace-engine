@@ -140,6 +140,28 @@ fn attr<'a>(attrs: &'a str, key: &str) -> &'a str {
         .map_or("", |(v, _)| v)
 }
 
+// Before the first separator, only the start of a record can open a quoted
+// field. Mid-field quotes are literal, matching the csv reader.
+fn csv_delimiter(input: &str) -> u8 {
+    let mut bytes = input.bytes().peekable();
+    let mut start = true;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b',' | b';' => return byte,
+            b'"' if start => {
+                while let Some(inner) = bytes.next() {
+                    if inner == b'"' && bytes.next_if_eq(&b'"').is_none() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        start = matches!(byte, b'\r' | b'\n');
+    }
+    b','
+}
+
 /// Accept extended M3U, W3U, one link per line and CSV with a link in either of the first two columns.
 pub fn parse(input: &str) -> Result<Parsed, &'static str> {
     if input.len() > MAX_BYTES {
@@ -171,17 +193,7 @@ pub fn parse(input: &str) -> Result<Parsed, &'static str> {
             }
         }
     } else {
-        // A quoted field can contain both punctuation marks, including escaped quotes.
-        let mut quoted = false;
-        let delimiter = input
-            .bytes()
-            .find(|&byte| {
-                if byte == b'"' {
-                    quoted = !quoted;
-                }
-                !quoted && matches!(byte, b',' | b';')
-            })
-            .unwrap_or(b',');
+        let delimiter = csv_delimiter(input);
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
@@ -190,16 +202,15 @@ pub fn parse(input: &str) -> Result<Parsed, &'static str> {
         for (i, row) in reader.records().enumerate() {
             let row = row.map_err(|_| "invalid_csv")?;
             let col = |n| row.get(n).unwrap_or_default().trim();
-            if i == 0
-                && [col(0), col(1)]
-                    .iter()
-                    .any(|v| v.eq_ignore_ascii_case("url"))
-            {
-                continue;
-            }
             let (link, name) = if target(col(0)).is_some() {
                 (col(0), col(1))
             } else {
+                if i == 0
+                    && (col(0).eq_ignore_ascii_case("url") || col(1).eq_ignore_ascii_case("url"))
+                    && target(col(1)).is_none()
+                {
+                    continue;
+                }
                 (col(1), col(0))
             };
             result.push(link, name, col(2), col(3), "")?;
@@ -275,5 +286,24 @@ mod tests {
             assert_eq!(parse(&format!("{header}\n{ID}")).unwrap().channels.len(), 1);
         }
         assert_eq!(parse("{broken"), Err("invalid_w3u"));
+    }
+
+    #[test]
+    fn csv_literal_quotes_and_header_like_names() {
+        for name in [r#"5" A"#, r#""A""B,C""#] {
+            let parsed = parse(&format!("{name};acestream://{ID}")).unwrap();
+            assert_eq!(parsed.channels[0].id, ID);
+        }
+        for row in [
+            format!("URL,acestream://{ID}"),
+            format!("acestream://{ID},URL"),
+        ] {
+            assert_eq!(parse(&row).unwrap().channels[0].name, "URL");
+        }
+        for header in ["name,url", "url,name"] {
+            let parsed = parse(&format!("{header}\nA,{ID}")).unwrap();
+            assert_eq!(parsed.unsupported, 0);
+            assert_eq!(parsed.channels.len(), 1);
+        }
     }
 }

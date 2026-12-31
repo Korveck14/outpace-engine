@@ -45,11 +45,17 @@ struct Record {
     channels: Vec<Channel>,
 }
 impl Record {
-    fn info(&self) -> serde_json::Value {
+    fn visible(&self, tvbus: bool) -> impl Iterator<Item = &Channel> {
+        self.channels
+            .iter()
+            .filter(move |c| tvbus || c.network != "tvbus")
+    }
+
+    fn info(&self, tvbus: bool) -> serde_json::Value {
         serde_json::json!({
             "id": self.id, "name": self.name, "remote": self.url.is_some(),
             "updated": self.updated, "attempted": self.attempted, "failed": self.failed,
-            "unsupported": self.unsupported, "channels": self.channels.len()
+            "unsupported": self.unsupported, "channels": self.visible(tvbus).count()
         })
     }
     fn stale(&self) -> bool {
@@ -225,8 +231,11 @@ async fn update(store: Arc<Store>, change: Change, input: Input) -> Result<Respo
                 None => input.content.ok_or(bad("missing_source")),
             };
             r.attempted = now();
+            // Refresh a previously mixed subscription without losing hidden TVBus rows.
+            let keep_tvbus =
+                store.tvbus || (refresh && r.channels.iter().any(|c| c.network == "tvbus"));
             let parsed = match content {
-                Ok(content) => parse_channels(content, store.tvbus).await,
+                Ok(content) => parse_channels(content, keep_tvbus).await,
                 Err(e) => Err(e),
             };
             match parsed {
@@ -247,7 +256,7 @@ async fn update(store: Arc<Store>, change: Change, input: Input) -> Result<Respo
         }
         match failure {
             Some(e) => Err(e),
-            None => Ok(Json(r.info()).into_response()),
+            None => Ok(Json(r.info(store.tvbus)).into_response()),
         }
     };
     // Finish the atomic replacement and publication together even if the client disconnects.
@@ -337,7 +346,8 @@ fn read(s: Arc<Store>) -> Arc<Vec<Record>> {
     snapshot
 }
 async fn index(State(s): State<Arc<Store>>) -> impl IntoResponse {
-    Json(read(s).iter().map(Record::info).collect::<Vec<_>>())
+    let tvbus = s.tvbus;
+    Json(read(s).iter().map(|r| r.info(tvbus)).collect::<Vec<_>>())
 }
 
 fn select<'a>(records: &'a [Record], id: Option<&str>) -> Result<&'a [Record], Error> {
@@ -351,11 +361,11 @@ fn select<'a>(records: &'a [Record], id: Option<&str>) -> Result<&'a [Record], E
     }
 }
 async fn groups(State(s): State<Arc<Store>>, Path(id): Path<String>) -> Result<Response, Error> {
+    let tvbus = s.tvbus;
     let snapshot = read(s);
     let mut seen = HashSet::new();
     let groups = select(&snapshot, Some(&id))?[0]
-        .channels
-        .iter()
+        .visible(tvbus)
         .map(|c| &c.group)
         .filter(|g| seen.insert(*g))
         .collect::<Vec<_>>();
@@ -370,12 +380,13 @@ fn rows(
     records: &[Record],
     id: Option<Path<String>>,
     filter: Filter,
+    tvbus: bool,
 ) -> Result<Vec<&Channel>, Error> {
     let q = lists::fold(filter.q.as_deref().unwrap_or_default());
     let mut seen = HashSet::new();
     Ok(select(records, id.as_ref().map(|p| p.0.as_str()))?
         .iter()
-        .flat_map(|r| &r.channels)
+        .flat_map(|r| r.visible(tvbus))
         .filter(|c| filter.group.as_ref().is_none_or(|g| &c.group == g))
         .filter(|c| q.is_empty() || lists::fold(&c.name).contains(&q))
         .filter(|c| id.is_some() || seen.insert((&c.network, &c.id)))
@@ -386,8 +397,9 @@ async fn channels(
     id: Option<Path<String>>,
     Query(filter): Query<Filter>,
 ) -> Result<Response, Error> {
+    let tvbus = s.tvbus;
     let snapshot = read(s);
-    Ok(Json(rows(&snapshot, id, filter)?).into_response())
+    Ok(Json(rows(&snapshot, id, filter, tvbus)?).into_response())
 }
 async fn export(
     State(s): State<Arc<Store>>,
@@ -401,13 +413,17 @@ async fn export(
         .and_then(|v| v.parse::<Authority>().ok())
         .filter(|a| a.as_str().len() <= 261 && !a.as_str().contains('@'))
         .ok_or(bad("invalid_host"))?;
+    let tvbus = s.tvbus;
     let snapshot = read(s);
     Ok((
         [
             (header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8"),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
-        lists::playlist(&format!("http://{host}"), rows(&snapshot, id, filter)?),
+        lists::playlist(
+            &format!("http://{host}"),
+            rows(&snapshot, id, filter, tvbus)?,
+        ),
     )
         .into_response())
 }
@@ -574,5 +590,46 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
         assert_eq!(store.snapshot()[0].channels, disk[0].channels);
         assert_eq!(disk[0].channels[0].name, "B");
+    }
+
+    #[tokio::test]
+    async fn cached_tvbus_rows_follow_the_current_provider_setting() {
+        let dir = crate::test_dir::TestDir::new("lists-tvbus");
+        let file = dir.join("lists.json");
+        let app = router(file.clone(), true).await.unwrap();
+        let content = format!("#EXTM3U\n{ID}\n#EXTINF:-1 group-title=\"B\",B\ntvbus://12R813tVL89596Gs7ZZzu69PJGfA1ayFy9S9nbRBXKtr5iJpZGo");
+        let info: Value = serde_json::from_str(
+            &call(
+                &app,
+                "POST",
+                "/lists",
+                json!({"name":"A","content":content}),
+                200,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(info["channels"], 2);
+        let path = format!("/lists/{}", info["id"].as_str().unwrap());
+        for enabled in [false, true] {
+            let app = router(file.clone(), enabled).await.unwrap();
+            let index: Value =
+                serde_json::from_str(&call(&app, "GET", "/lists", Value::Null, 200).await).unwrap();
+            assert_eq!(index[0]["channels"], if enabled { 2 } else { 1 });
+            assert_eq!(
+                call(&app, "GET", &format!("{path}/groups"), Value::Null, 200)
+                    .await
+                    .contains("B"),
+                enabled
+            );
+            for prefix in ["", path.as_str()] {
+                for route in ["channels", "playlist.m3u"] {
+                    let body =
+                        call(&app, "GET", &format!("{prefix}/{route}"), Value::Null, 200).await;
+                    assert!(body.contains(ID));
+                    assert_eq!(body.contains("tvbus"), enabled);
+                }
+            }
+        }
     }
 }

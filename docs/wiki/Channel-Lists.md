@@ -34,7 +34,8 @@ URLs. Preserve the client-facing Host. Each player fetches any listed logos inde
 
 Supported targets are AceStream content IDs, `acestream://` links and
 `/ace/getstream?id=…` or `/ace/manifest.m3u8?id=…` links.
-Enable [TVBus](TVBus) before importing `tvbus://` entries. Other targets are skipped.
+Enable [TVBus](TVBus) before importing `tvbus://` entries. Turning TVBus off hides cached TVBus channels from counts, groups, search and export.
+Turning it back on restores those entries. Other targets are skipped.
 No arbitrary IPTV URL is proxied. Use only sources you trust.
 
 ## API
