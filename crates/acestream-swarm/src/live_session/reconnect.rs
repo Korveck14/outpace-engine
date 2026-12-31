@@ -67,7 +67,19 @@ struct Candidate {
     origin: super::PeerSource,
     /// Most recent live piece window advertised for this peer via PEX (`id=12`), if any.
     pex_window: Option<acestream_wire::peer_exchange::PieceWindow>,
+    /// Last time this peer produced contiguous output in this session.
+    produced_at: Option<Instant>,
+    /// Set by [`SessionCandidates::prefer_recent_producers`]: ranked ahead of other
+    /// candidates until then.
+    preferred_until: Option<Instant>,
 }
+
+/// How long after its last output a peer is still preferred for a pool rebuild.
+const RECENT_PRODUCER_WINDOW: Duration = Duration::from_secs(30);
+/// Redial failures after which a recent producer gets the normal backoff again.
+const MAX_PREFERRED_FAILURES: u32 = 2;
+/// How long redialed producers stay ranked ahead of other candidates.
+const PREFERRED_RANK_WINDOW: Duration = Duration::from_secs(10);
 
 /// Longest failure backoff while the session has no pool.
 const POOLLESS_BACKOFF: Duration = Duration::from_secs(8);
@@ -211,6 +223,8 @@ impl SessionCandidates {
             backoff_until: None,
             origin,
             pex_window,
+            produced_at: None,
+            preferred_until: None,
         });
         self.index.insert(addr, pos);
         true
@@ -274,7 +288,8 @@ impl SessionCandidates {
 
     pub(super) fn eligible(&self, now: Instant) -> Vec<SocketAddrV4> {
         let mut eligible: Vec<_> = self.entries.iter().filter(|c| c.retry_at <= now).collect();
-        eligible.sort_by_key(|c| (c.explorations, c.kind, c.admissions));
+        let other = |c: &Candidate| !c.preferred_until.is_some_and(|until| until > now);
+        eligible.sort_by_key(|c| (c.explorations, other(c), c.kind, c.admissions));
         eligible.into_iter().map(|c| c.addr).collect()
     }
 
@@ -531,8 +546,47 @@ impl SessionCandidates {
         if let Some(c) = self.get_mut(addr) {
             c.failures = 0;
             c.backoff_until = None;
+            c.produced_at = Some(Instant::now());
             c.retry_after(Instant::now());
         }
+    }
+
+    /// Whether `addr` is ranked first for the current rebuild.
+    pub(super) fn preferred(&self, addr: SocketAddrV4, now: Instant) -> bool {
+        self.get(addr)
+            .is_some_and(|c| c.preferred_until.is_some_and(|until| until > now))
+    }
+
+    /// Before a pool rebuild, make the peers that were producing output moments ago the
+    /// first to redial. When a whole pool stalls together, its source
+    /// hiccupped: the same peers serve the live edge again within a second, while untested
+    /// gossip candidates mostly time out. Without this, the stall/loss backoff keeps them
+    /// out of the entire rebuild round and their exploration count puts them behind every
+    /// untouched candidate. Only applies when at least two recent producers are left (a
+    /// single stale relay keeps the stock path to other sources). Holds and rejections
+    /// still apply. The preference is consumed: only new output earns it again.
+    pub(super) fn prefer_recent_producers(&mut self, now: Instant) -> usize {
+        let pick: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| {
+                let c = &self.entries[i];
+                c.produced_at
+                    .is_some_and(|at| now.saturating_duration_since(at) <= RECENT_PRODUCER_WINDOW)
+                    && c.failures <= MAX_PREFERRED_FAILURES
+                    && !c.protected(now)
+            })
+            .collect();
+        if pick.len() < 2 {
+            return 0;
+        }
+        for &i in &pick {
+            let c = &mut self.entries[i];
+            c.explorations = 0;
+            c.backoff_until = None;
+            c.produced_at = None;
+            c.preferred_until = Some(now + PREFERRED_RANK_WINDOW);
+            c.retry_after(now);
+        }
+        pick.len()
     }
 
     // Refreshing an obsolete active source window is neither a network failure nor a
@@ -617,6 +671,66 @@ mod tests {
         );
         candidates.cool_down(alternative, next + Duration::from_secs(5));
         assert_eq!(candidates.next_probe(next, next, inactive), Some(other));
+    }
+
+    #[test]
+    fn stalled_recent_producers_are_redialed_before_untested_gossip() {
+        let mut candidates = SessionCandidates::default();
+        for port in 10..40 {
+            candidates.learn(addr(port), CandidateKind::Pex);
+        }
+        candidates.learn(addr(2), CandidateKind::Discovered);
+        candidates.learn(addr(3), CandidateKind::Discovered);
+        candidates.admitted(addr(2));
+        candidates.admitted(addr(3));
+        candidates.productive(addr(2));
+        candidates.productive(addr(3));
+        candidates.admitted(addr(2));
+        candidates.admitted(addr(3));
+        let now = Instant::now();
+        // the pool stalls: both producers back off and would sit out the rebuild
+        candidates.failed(addr(2), now);
+        candidates.failed(addr(3), now);
+        assert!(!candidates.eligible(now).contains(&addr(2)));
+        assert_eq!(candidates.prefer_recent_producers(now), 2);
+        let ready = candidates.eligible(now);
+        assert_eq!(&ready[..2], &[addr(2), addr(3)]);
+        // one redial per outage: without new output the next rebuild uses the normal backoff
+        candidates.failed(addr(2), now);
+        assert_eq!(candidates.prefer_recent_producers(now), 0);
+        assert!(!candidates.eligible(now).contains(&addr(2)));
+        // and the preference expires with the window
+        candidates.productive(addr(2));
+        candidates.productive(addr(3));
+        let later = Instant::now() + RECENT_PRODUCER_WINDOW + Duration::from_secs(1);
+        assert_eq!(candidates.prefer_recent_producers(later), 0);
+    }
+
+    #[test]
+    fn rejected_recent_producer_stays_out() {
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(addr(2), CandidateKind::Discovered);
+        candidates.learn(addr(3), CandidateKind::Discovered);
+        candidates.learn(addr(4), CandidateKind::Discovered);
+        candidates.productive(addr(2));
+        candidates.productive(addr(3));
+        candidates.productive(addr(4));
+        let now = Instant::now();
+        candidates.rejected(addr(2), now);
+        assert_eq!(candidates.prefer_recent_producers(now), 2);
+        assert!(!candidates.eligible(now).contains(&addr(2)));
+    }
+
+    #[test]
+    fn a_single_stale_producer_keeps_the_stock_backoff() {
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(addr(2), CandidateKind::Pex);
+        candidates.learn(addr(3), CandidateKind::Source);
+        candidates.productive(addr(2));
+        let now = Instant::now();
+        candidates.failed(addr(2), now);
+        assert_eq!(candidates.prefer_recent_producers(now), 0);
+        assert_eq!(candidates.eligible(now), vec![addr(3)]);
     }
 
     #[test]
