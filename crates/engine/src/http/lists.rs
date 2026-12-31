@@ -253,16 +253,42 @@ async fn update(store: Arc<Store>, change: Change, input: Input) -> Result<Respo
     // Finish the atomic replacement and publication together even if the client disconnects.
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let bytes = serde_json::to_vec(&records).map_err(|_| STORAGE)?;
-        if bytes.len() > MAX_STORE {
-            return Err(bad("library_too_large"));
-        }
-        crate::key_names::write_private(&store.path, &bytes, true).map_err(|_| STORAGE)?;
-        *store.records.write().unwrap() = Arc::new(records);
+        let refresh = matches!(change, Change::Refresh(_)).then_some(index);
+        persist(&store, records, refresh, crate::dir_sync::sync_directory)?;
         result
     })
     .await
     .map_err(|_| STORAGE)?
+}
+
+fn persist(
+    store: &Store,
+    records: Vec<Record>,
+    refresh: Option<usize>,
+    sync: impl FnOnce(&std::path::Path) -> io::Result<()>,
+) -> Result<(), Error> {
+    let publish = || {
+        let bytes = serde_json::to_vec(&records).map_err(|_| STORAGE)?;
+        if bytes.len() > MAX_STORE {
+            return Err(bad("library_too_large"));
+        }
+        crate::key_names::publish_private(&store.path, &bytes, true).map_err(|_| STORAGE)
+    };
+    let dir = match publish() {
+        Ok(dir) => dir,
+        Err(error) => {
+            // The old copy is still authoritative. Back off even when the disk is full.
+            if let Some(index) = refresh {
+                let mut snapshot = store.records.write().unwrap();
+                let previous = &mut Arc::make_mut(&mut snapshot)[index];
+                previous.attempted = now();
+                previous.failed = true;
+            }
+            return Err(error);
+        }
+    };
+    *store.records.write().unwrap() = Arc::new(records);
+    sync(dir).map_err(|_| STORAGE)
 }
 
 async fn add(State(s): State<Arc<Store>>, Json(input): Json<Input>) -> Result<Response, Error> {
@@ -278,7 +304,14 @@ async fn edit(
 async fn remove(State(s): State<Arc<Store>>, Path(id): Path<String>) -> Result<Response, Error> {
     update(s, Change::Remove(id), Input::default()).await
 }
-async fn refresh(State(s): State<Arc<Store>>, Path(id): Path<String>) -> Result<Response, Error> {
+async fn refresh(
+    State(s): State<Arc<Store>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    if super::cross_site(&headers) {
+        return Err((StatusCode::FORBIDDEN, "cross_origin"));
+    }
     update(s, Change::Refresh(id), Input::default()).await
 }
 
@@ -479,6 +512,18 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&records).unwrap()).unwrap();
         let app = router(file, false).await.unwrap();
         let path = format!("/lists/{}/refresh", records[0].id);
+        let request = Request::post(&path)
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "https://example.org")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(call(&app, "GET", "/lists", Value::Null, 200)
+            .await
+            .contains("\"failed\":false"));
         let error = call(&app, "POST", &path, Value::Null, 422).await;
         assert!(!error.contains("secret"));
         let info = call(&app, "GET", "/lists", Value::Null, 200).await;
@@ -487,5 +532,47 @@ mod tests {
         assert!(call(&app, "GET", "/playlist.m3u", Value::Null, 200)
             .await
             .contains(ID));
+    }
+
+    #[test]
+    fn refresh_failure_before_and_after_rename() {
+        let dir = crate::test_dir::TestDir::new("list-publish");
+        let record = Record {
+            id: "a".into(),
+            name: "A".into(),
+            url: Some("https://example.org".into()),
+            attempted: 0,
+            updated: 0,
+            failed: false,
+            unsupported: 0,
+            channels: vec![Channel::default()],
+        };
+        let mut store = Store {
+            path: dir.join("absent/lists.json"),
+            records: RwLock::new(Arc::new(vec![record.clone()])),
+            writer: Arc::default(),
+            refreshing: Arc::default(),
+            tvbus: false,
+        };
+        let mut replacement = record;
+        replacement.channels[0].name = "B".into();
+        assert_eq!(
+            persist(&store, vec![replacement.clone()], Some(0), |_| Ok(())),
+            Err(STORAGE)
+        );
+        let old = store.snapshot();
+        assert!(old[0].failed && !old[0].stale());
+        assert_eq!(old[0].channels[0].name, "");
+        store.path = dir.join("lists.json");
+        assert_eq!(
+            persist(&store, vec![replacement], Some(0), |_| Err(
+                io::Error::other("sync")
+            )),
+            Err(STORAGE)
+        );
+        let disk: Vec<Record> =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(store.snapshot()[0].channels, disk[0].channels);
+        assert_eq!(disk[0].channels[0].name, "B");
     }
 }

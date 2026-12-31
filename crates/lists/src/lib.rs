@@ -147,13 +147,14 @@ pub fn parse(input: &str) -> Result<Parsed, &'static str> {
     }
     let input = input.trim_start_matches('\u{feff}').trim();
     let mut result = Parsed::default();
-    if input.starts_with(['{', '[']) {
-        result.w3u(&serde_json::from_str(input).map_err(|_| "invalid_w3u")?, "")?;
-    } else if input.starts_with('#')
-        || input
-            .lines()
-            .any(|l| l.trim_start().starts_with("#EXTINF:"))
-    {
+    let json = input
+        .starts_with(['{', '['])
+        .then(|| serde_json::from_str(input));
+    if let Some(Ok(node)) = &json {
+        result.w3u(node, "")?;
+    } else if input.lines().map(str::trim_start).any(|line| {
+        line.starts_with("#EXTINF:") || line.split_whitespace().next() == Some("#EXTM3U")
+    }) {
         let mut meta = ("", "");
         for line in input.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if let Some(info) = line.strip_prefix("#EXTINF:") {
@@ -170,15 +171,17 @@ pub fn parse(input: &str) -> Result<Parsed, &'static str> {
             }
         }
     } else {
-        let delimiter = if input
-            .lines()
-            .next()
-            .is_some_and(|s| s.contains(';') && !s.contains(','))
-        {
-            b';'
-        } else {
-            b','
-        };
+        // A quoted field can contain both punctuation marks, including escaped quotes.
+        let mut quoted = false;
+        let delimiter = input
+            .bytes()
+            .find(|&byte| {
+                if byte == b'"' {
+                    quoted = !quoted;
+                }
+                !quoted && matches!(byte, b',' | b';')
+            })
+            .unwrap_or(b',');
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
@@ -201,6 +204,9 @@ pub fn parse(input: &str) -> Result<Parsed, &'static str> {
             };
             result.push(link, name, col(2), col(3), "")?;
         }
+    }
+    if json.is_some_and(|parsed| parsed.is_err()) && result.channels.is_empty() {
+        return Err("invalid_w3u");
     }
     Ok(result)
 }
@@ -251,5 +257,23 @@ mod tests {
         );
         assert_eq!(parse(&"x".repeat(MAX_BYTES + 1)), Err("list_too_large"));
         assert_eq!(parse("tvbus://../invalid").unwrap().unsupported, 1);
+    }
+
+    #[test]
+    fn csv_punctuation_and_comment_prefixed_links() {
+        for name in ["[A]", "{A}", "#A"] {
+            let parsed = parse(&format!("{name},acestream://{ID}")).unwrap();
+            assert_eq!(parsed.channels[0].name, name);
+        }
+        for row in [
+            format!(r#""A,B";acestream://{ID}"#),
+            format!(r#"acestream://{ID};"A,B""#),
+        ] {
+            assert_eq!(parse(&row).unwrap().channels[0].name, "A,B");
+        }
+        for header in ["# comment", "#EXTM3U\n# comment"] {
+            assert_eq!(parse(&format!("{header}\n{ID}")).unwrap().channels.len(), 1);
+        }
+        assert_eq!(parse("{broken"), Err("invalid_w3u"));
     }
 }
