@@ -66,9 +66,12 @@ async fn plays_a_channel_and_reports_statistics() {
         assert!(last.is_none_or(|last| id == last + 1));
         last = Some(id);
     }
+    tokio::time::sleep(RATE_WINDOW).await;
     let stats = source.stats_handle().unwrap().snapshot();
     assert_eq!((stats.peers, stats.uploaded), (1, 0));
     assert!(stats.downloaded >= 100 * 7 * 188);
+    assert!(stats.download_rate > 0);
+    assert_eq!(stats.bitrate, stats.download_rate * 8);
     source.shutdown().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(fake.live.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -265,8 +268,16 @@ async fn the_engine_transport_refuses_private_brokers_and_peers() {
     let mut buffer = [0; 16];
     let received = other.recv_from(&mut buffer);
     assert!(tokio::time::timeout(quiet, received).await.is_err());
-    // Callers use the same port over TCP.
-    let mut listener = transport.listen(port).await.unwrap();
+    // Callers use the same port over TCP. Another test may already have it there, so try a few.
+    let mut free = None;
+    for _ in 0..20 {
+        let port = transport.bind_udp().await.unwrap().local_port();
+        if let Ok(listener) = transport.listen(port).await {
+            free = Some((listener, port));
+            break;
+        }
+    }
+    let (mut listener, port) = free.expect("a port that is free over TCP");
     let call = tokio::net::TcpStream::connect(("127.0.0.1", port));
     let (_caller, accepted) = tokio::join!(call, listener.accept());
     assert!(accepted.is_ok());

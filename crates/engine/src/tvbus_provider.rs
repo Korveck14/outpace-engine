@@ -372,7 +372,7 @@ impl StreamProvider for TvbusProvider {
         let stats = Arc::new(Stats {
             stream: stream.stats(),
             rates: Mutex::new(Rates {
-                measured: Instant::now(),
+                measured: tokio::time::Instant::now(),
                 downloaded: 0,
                 uploaded: 0,
                 download: 0,
@@ -429,7 +429,7 @@ struct Stats {
 
 /// When the rates were last measured, the byte counts then, and the rates.
 struct Rates {
-    measured: Instant,
+    measured: tokio::time::Instant,
     downloaded: u64,
     uploaded: u64,
     download: u64,
@@ -445,7 +445,7 @@ impl StatsReader for Stats {
         if elapsed >= RATE_WINDOW {
             let per_second = |bytes: u64| (u128::from(bytes) * 1000 / elapsed.as_millis()) as u64;
             *rates = Rates {
-                measured: Instant::now(),
+                measured: tokio::time::Instant::now(),
                 download: per_second(stats.downloaded - rates.downloaded),
                 upload: per_second(stats.uploaded - rates.uploaded),
                 downloaded: stats.downloaded,
@@ -454,6 +454,7 @@ impl StatsReader for Stats {
         }
         SourceStats {
             peers: stats.peers,
+            bitrate: rates.download.saturating_mul(8),
             buffer_ms: u64::from(stats.buffered_blocks) * u64::from(stats.block_ms),
             download_rate: rates.download,
             upload_rate: rates.upload,
