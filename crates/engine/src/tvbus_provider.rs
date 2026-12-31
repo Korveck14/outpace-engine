@@ -1,14 +1,16 @@
-//! The `"tvbus"` provider: public TVBus channels over TCP, through the `tvbus` crate. Off unless
+//! The `"tvbus"` provider: public TVBus channels, through the `tvbus` crate. Off unless
 //! `tvbus.enabled` is set. An id is the text after `tvbus://`.
 //!
 //! Addresses identify channels and brokers, so neither they nor peer addresses are ever logged.
 
+use crate::config::Config;
 use crate::provider::{
     ProviderError, SourceStats, StatsHandle, StatsReader, StreamProvider, TsSource,
 };
 use crate::session_policy::SessionPolicy;
 use crate::start_failure::ProviderStartFailure;
 use crate::startup_buffer::StartupBufferedSource;
+use crate::store_policy::StorePolicy;
 use acestream_swarm::http_fetch::{self, FetchPolicy, FetchUrl, PostRequest};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,12 +18,18 @@ use media::mpegts::{is_aligned, TsResync};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::ReadBuf;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tvbus::broker::{HttpReply, HttpRequest, MAX_REPLY};
-use tvbus::{Address, MediaStream, OpenError, PeerStream, StreamError, Transport};
+use tvbus::{
+    Address, DatagramSocket, Listener, MediaStream, OpenError, Options, PeerStream, StreamError,
+    Transport, Upload,
+};
 
 const SCHEME: &str = "tvbus://";
 /// How long a start may take to produce usable media once the broker has accepted.
@@ -29,13 +37,94 @@ const FIRST_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Started this much further back than the startup buffer needs, to allow for keyframes.
 const START_MARGIN: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// More callers than this would leave too little room for connections of our own.
+const MAX_INBOUND: usize = 64;
 
-/// The engine's outbound rules: its proxy, bundled TLS roots, no redirects, and public
-/// addresses only.
-struct EngineTransport;
+/// The engine's rules: its proxy, bundled TLS roots, no redirects, and public addresses only.
+/// Without UDP through proxies, an active proxy leaves only TCP.
+struct EngineTransport {
+    /// The local address for peer sockets, or `None` for one that only IPv6 could use. A
+    /// channel keeps the one it started with, so that all its sockets share it.
+    bind: Option<Ipv4Addr>,
+}
+
+impl EngineTransport {
+    fn new(settings: &InboundSettings) -> Self {
+        let bind = settings.bind_address();
+        Self { bind }
+    }
+
+    /// The address for a socket that peers use directly.
+    fn direct_address(&self) -> io::Result<Ipv4Addr> {
+        let address = self.bind.filter(|_| self.is_direct());
+        address.ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+}
+
+struct PeerSocket {
+    socket: UdpSocket,
+    port: u16,
+}
+
+impl DatagramSocket for PeerSocket {
+    fn local_port(&self) -> u16 {
+        self.port
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddrV4>> {
+        loop {
+            buffer.clear();
+            if let SocketAddr::V4(from) = ready!(self.socket.poll_recv_from(cx, buffer))? {
+                if acestream_swarm::proxy::untrusted_datagram_allowed(*from.ip()) {
+                    return Poll::Ready(Ok(from));
+                }
+            }
+        }
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        datagram: &[u8],
+        to: SocketAddrV4,
+    ) -> Poll<io::Result<()>> {
+        // Checked for every datagram, because a fallback proxy can take over at any time.
+        if acestream_swarm::proxy::untrusted_datagram_allowed(*to.ip()) {
+            ready!(self.socket.poll_send_to(cx, datagram, to.into()))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct PeerListener(TcpListener);
+
+#[async_trait]
+impl Listener for PeerListener {
+    async fn accept(&mut self) -> io::Result<(Box<dyn PeerStream>, SocketAddrV4)> {
+        loop {
+            let (stream, from) = self.0.accept().await?;
+            // A fallback proxy may have taken over since.
+            if acestream_swarm::proxy::active().is_some() {
+                continue;
+            }
+            if let SocketAddr::V4(from) = from {
+                let _ = stream.set_nodelay(true);
+                return Ok((Box::new(stream), from));
+            }
+        }
+    }
+}
 
 #[async_trait]
 impl Transport for EngineTransport {
+    fn is_direct(&self) -> bool {
+        acestream_swarm::proxy::active().is_none()
+    }
+
     async fn post(&self, request: HttpRequest) -> io::Result<HttpReply> {
         let policy = FetchPolicy {
             allow_non_global: false,
@@ -46,6 +135,7 @@ impl Transport for EngineTransport {
             policy,
             headers: &request.headers,
             body: request.body,
+            direct_only: request.direct_only,
             max_body: MAX_REPLY,
             connect_timeout: Duration::from_secs(10),
             deadline: Duration::from_secs(15),
@@ -59,34 +149,167 @@ impl Transport for EngineTransport {
         let stream = acestream_swarm::proxy::connect_untrusted_peer(peer).await?;
         Ok(Box::new(stream))
     }
-}
 
-pub struct TvbusProvider {
-    transport: Arc<dyn Transport>,
-    session_policy: watch::Receiver<Arc<SessionPolicy>>,
-}
-
-impl TvbusProvider {
-    pub fn new(session_policy: watch::Receiver<Arc<SessionPolicy>>) -> Self {
-        Self::with_transport(Arc::new(EngineTransport), session_policy)
+    async fn bind_udp(&self) -> io::Result<Arc<dyn DatagramSocket>> {
+        let socket = UdpSocket::bind((self.direct_address()?, 0)).await?;
+        let port = socket.local_addr()?.port();
+        Ok(Arc::new(PeerSocket { socket, port }))
     }
 
-    pub(crate) fn with_transport(
-        transport: Arc<dyn Transport>,
-        session_policy: watch::Receiver<Arc<SessionPolicy>>,
-    ) -> Self {
-        Self {
-            transport,
-            session_policy,
+    async fn listen(&self, port: u16) -> io::Result<Box<dyn Listener>> {
+        let listener = TcpListener::bind((self.direct_address()?, port)).await?;
+        Ok(Box::new(PeerListener(listener)))
+    }
+}
+
+/// The settings for connections from peers. The property store and the peer listener's reload
+/// change them while the engine runs.
+pub struct InboundSettings {
+    state: Mutex<InboundState>,
+    /// Most connections per channel, with every setting taken into account.
+    limit: watch::Sender<usize>,
+}
+
+struct InboundState {
+    enabled: bool,
+    listen: IpAddr,
+    total: usize,
+    per_stream: usize,
+}
+
+impl InboundSettings {
+    pub fn from_config(config: &Config) -> Arc<Self> {
+        let state = InboundState {
+            enabled: config.enable_inbound,
+            listen: config.peer_listen.ip(),
+            total: config.max_inbound_peers,
+            per_stream: config.max_inbound_per_stream,
+        };
+        Arc::new(Self {
+            limit: watch::channel(state.limit()).0,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut InboundState)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state);
+        self.limit.send_replace(state.limit());
+    }
+
+    /// Use `config`'s connection limits.
+    pub fn set_limits(&self, config: &Config) {
+        self.change(|state| {
+            state.total = config.max_inbound_peers;
+            state.per_stream = config.max_inbound_per_stream;
+        });
+    }
+
+    /// Use `config`'s listener settings. Channels that are already open keep their address.
+    pub fn set_listener(&self, config: &Config) {
+        self.change(|state| {
+            state.enabled = config.enable_inbound;
+            state.listen = config.peer_listen.ip();
+        });
+    }
+
+    /// See [`EngineTransport::bind`].
+    fn bind_address(&self) -> Option<Ipv4Addr> {
+        match self.state.lock().unwrap().listen {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => None,
         }
     }
 }
 
+impl InboundState {
+    fn limit(&self) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        // As for Ace Stream: a total of zero acts as one, and a per-stream limit of zero
+        // leaves only the total.
+        let total = self.total.max(1);
+        let most = match self.per_stream {
+            0 => total,
+            most => most.min(total),
+        };
+        most.min(MAX_INBOUND)
+    }
+}
+
+/// How much to upload, following the engine's seeding settings.
+#[derive(Clone)]
+pub struct Seeding {
+    enabled: bool,
+    inbound: Arc<InboundSettings>,
+    store: Arc<StorePolicy>,
+}
+
+impl Seeding {
+    pub fn new(config: &Config, store: Arc<StorePolicy>, inbound: Arc<InboundSettings>) -> Self {
+        Self {
+            enabled: config.enable_seeding,
+            inbound,
+            store,
+        }
+    }
+
+    fn upload(&self) -> Option<Upload> {
+        self.enabled.then(|| Upload {
+            retention: self.store.seed_retention().unwrap_or(Duration::MAX),
+            max_bytes: usize::try_from(self.store.seed_bytes()).unwrap_or(usize::MAX),
+            max_inbound: self.inbound.limit.subscribe(),
+        })
+    }
+}
+
+/// Makes the transport for one channel.
+type NewTransport = Box<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
+
+pub struct TvbusProvider {
+    transport: NewTransport,
+    session_policy: watch::Receiver<Arc<SessionPolicy>>,
+    seeding: Seeding,
+}
+
+impl TvbusProvider {
+    pub fn new(
+        config: &Config,
+        store: Arc<StorePolicy>,
+        inbound: Arc<InboundSettings>,
+        session_policy: watch::Receiver<Arc<SessionPolicy>>,
+    ) -> Self {
+        let seeding = Seeding::new(config, store, inbound.clone());
+        let transport: NewTransport = Box::new(move || Arc::new(EngineTransport::new(&inbound)));
+        Self::with_transport(transport, session_policy, seeding)
+    }
+
+    pub(crate) fn with_transport(
+        transport: NewTransport,
+        session_policy: watch::Receiver<Arc<SessionPolicy>>,
+        seeding: Seeding,
+    ) -> Self {
+        Self {
+            transport,
+            session_policy,
+            seeding,
+        }
+    }
+}
+
+pub fn has_scheme(id: &str) -> bool {
+    let start = id.get(..SCHEME.len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(SCHEME))
+}
+
 /// Drop the scheme, which players and playlists may include.
 fn channel_id(id: &str) -> &str {
-    match id.split_at_checked(SCHEME.len()) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case(SCHEME) => rest,
-        _ => id,
+    if has_scheme(id) {
+        &id[SCHEME.len()..]
+    } else {
+        id
     }
 }
 
@@ -134,8 +357,11 @@ impl StreamProvider for TvbusProvider {
     ) -> Result<Box<dyn TsSource>, ProviderStartFailure> {
         let address = address(id)?;
         let startup = self.session_policy.borrow().startup_buffer;
-        let behind = Duration::from_millis(startup.target_ms) + START_MARGIN;
-        let stream = tvbus::open(&address, self.transport.clone(), behind)
+        let options = Options {
+            behind: Duration::from_millis(startup.target_ms) + START_MARGIN,
+            upload: self.seeding.upload(),
+        };
+        let stream = tvbus::open(&address, (self.transport)(), options)
             .await
             .map_err(|error| {
                 crate::alog!("[tvbus] start failed: {error}");
@@ -145,7 +371,13 @@ impl StreamProvider for TvbusProvider {
         progress.resolved();
         let stats = Arc::new(Stats {
             stream: stream.stats(),
-            rate: Mutex::new((Instant::now(), 0, 0)),
+            rates: Mutex::new(Rates {
+                measured: Instant::now(),
+                downloaded: 0,
+                uploaded: 0,
+                download: 0,
+                upload: 0,
+            }),
         });
         let mut source = TvbusSource {
             stream,
@@ -192,26 +424,42 @@ impl StreamProvider for TvbusProvider {
 
 struct Stats {
     stream: tvbus::client::StatsHandle,
-    /// When the download rate was last measured, the byte count then, and the rate.
-    rate: Mutex<(Instant, u64, u64)>,
+    rates: Mutex<Rates>,
+}
+
+/// When the rates were last measured, the byte counts then, and the rates.
+struct Rates {
+    measured: Instant,
+    downloaded: u64,
+    uploaded: u64,
+    download: u64,
+    upload: u64,
 }
 
 impl StatsReader for Stats {
     fn snapshot(&self) -> SourceStats {
-        let mut rate = self.rate.lock().unwrap();
+        let mut rates = self.rates.lock().unwrap();
         // Read under the lock, so that the count is never older than the stored one.
         let stats = self.stream.snapshot();
-        let elapsed = rate.0.elapsed();
+        let elapsed = rates.measured.elapsed();
         if elapsed >= RATE_WINDOW {
-            let bytes = u128::from(stats.downloaded - rate.1);
-            let per_second = bytes * 1000 / elapsed.as_millis();
-            *rate = (Instant::now(), stats.downloaded, per_second as u64);
+            let per_second = |bytes: u64| (u128::from(bytes) * 1000 / elapsed.as_millis()) as u64;
+            *rates = Rates {
+                measured: Instant::now(),
+                download: per_second(stats.downloaded - rates.downloaded),
+                upload: per_second(stats.uploaded - rates.uploaded),
+                downloaded: stats.downloaded,
+                uploaded: stats.uploaded,
+            };
         }
         SourceStats {
             peers: stats.peers,
             buffer_ms: u64::from(stats.buffered_blocks) * u64::from(stats.block_ms),
-            download_rate: rate.2,
+            download_rate: rates.download,
+            upload_rate: rates.upload,
             downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
+            peers_served: stats.peers_served,
             ..SourceStats::default()
         }
     }

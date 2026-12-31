@@ -617,6 +617,13 @@ pub async fn connect_untrusted_peer(endpoint: SocketAddrV4) -> std::io::Result<T
     Ok(stream)
 }
 
+/// Whether a UDP datagram may be exchanged with a peer of another network, whose address came
+/// from an untrusted broker or peer. The HTTP fetchers' address denylist applies, and nothing
+/// may bypass an active proxy.
+pub fn untrusted_datagram_allowed(peer: Ipv4Addr) -> bool {
+    active_installed().is_none() && crate::http_fetch::is_safe_ip(&IpAddr::V4(peer))
+}
+
 /// Dial `host:port` for an HTTP request. Through the proxy a host name is resolved remotely.
 pub(crate) async fn connect_host(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let Some(i) = active_installed() else {

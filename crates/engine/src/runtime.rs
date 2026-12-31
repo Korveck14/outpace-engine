@@ -70,6 +70,7 @@ pub struct EngineRuntime {
     /// `PATCH /properties` replaces and resizes. `None` without the `ace` network.
     playback_resolvers: Option<crate::resolvers::SharedResolvers>,
     descriptor_fallback: Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
+    tvbus_inbound: Option<Arc<crate::tvbus_provider::InboundSettings>>,
 
     background: RuntimeTasks,
 }
@@ -1246,8 +1247,14 @@ pub async fn build_runtime(
         }));
         registry.register(provider);
     }
-    if config.enable_tvbus {
+    let tvbus_inbound = config
+        .enable_tvbus
+        .then(|| crate::tvbus_provider::InboundSettings::from_config(&config));
+    if let Some(inbound) = &tvbus_inbound {
         registry.register(Arc::new(crate::tvbus_provider::TvbusProvider::new(
+            &config,
+            store_policy.clone(),
+            inbound.clone(),
             session_policy.clone(),
         )));
     }
@@ -1350,6 +1357,7 @@ pub async fn build_runtime(
         relay,
         relay_sources,
         playback_resolvers,
+        tvbus_inbound,
         descriptor_fallback,
 
         background,
@@ -1523,6 +1531,7 @@ async fn serve_http_inner(
         relay,
         relay_sources,
         playback_resolvers,
+        tvbus_inbound,
         descriptor_fallback,
 
         background: _,
@@ -1589,6 +1598,7 @@ async fn serve_http_inner(
             session: Some(session_policy_tx),
             seeds: Some(seed_registry.clone()),
             store: Some(broadcasts.store.clone()),
+            tvbus: tvbus_inbound.clone(),
             broadcasts: Some(broadcasts.registry.clone()),
             resolvers: playback_resolvers,
             descriptor_fallback,
@@ -1617,6 +1627,7 @@ async fn serve_http_inner(
         units::Shared {
             broadcasts: broadcasts.clone(),
             seed_registry: seed_registry.clone(),
+            tvbus: tvbus_inbound,
             identity,
             announce_port: announce_port_tx,
             reachability: reachability_tx,
@@ -1853,6 +1864,12 @@ mod hangup;
 mod units;
 
 async fn shutdown_signal() {
+    interrupted().await;
+    crate::alog!("[runtime] shutdown signal received; draining HTTP connections");
+}
+
+/// Wait for Ctrl+C, or for SIGTERM.
+pub(crate) async fn interrupted() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -1874,7 +1891,6 @@ async fn shutdown_signal() {
         () = ctrl_c => {},
         () = terminate => {},
     }
-    crate::alog!("[runtime] shutdown signal received; draining HTTP connections");
 }
 
 pub async fn mint_broadcast(

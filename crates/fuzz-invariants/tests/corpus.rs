@@ -4,12 +4,13 @@ type Target = (&'static str, fn(&[u8]));
 
 #[test]
 fn replay_committed_synthetic_inputs() {
-    let targets: [Target; 5] = [
+    let targets: [Target; 6] = [
         ("metadata", fuzz_invariants::metadata),
         ("peer_frames", fuzz_invariants::peer_frames),
         ("peer_extensions", fuzz_invariants::peer_extensions),
         ("media_resync", fuzz_invariants::media_resync),
         ("tvbus_messages", fuzz_invariants::tvbus_messages),
+        ("tvbus_datagrams", fuzz_invariants::tvbus_datagrams),
     ];
     for (name, target) in targets {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -59,6 +60,26 @@ fn positive_controls_reach_accepted_paths() {
         at += len;
     }
     assert_eq!(at, session.len());
+    let requests = include_bytes!("../corpus/tvbus_messages/requests");
+    let mut at = 0;
+    while let Ok(Some(len)) = tvbus::wire::message_len(&requests[at..]) {
+        let message = tvbus::wire::parse(&requests[at..at + len]).unwrap();
+        assert!(!matches!(message, tvbus::wire::Message::Other(_)));
+        at += len;
+    }
+    assert_eq!(at, requests.len());
+    let fed = |data| {
+        let fed = tvbus::testing::feed_datagrams(data);
+        (fed.messages, fed.accepted)
+    };
+    let datagrams = include_bytes!("../corpus/tvbus_datagrams/enet-data");
+    assert_eq!(fed(datagrams), (4, 0));
+    let datagrams = include_bytes!("../corpus/tvbus_datagrams/enet-inbound");
+    assert_eq!(fed(datagrams), (1, 1));
+    let datagrams = include_bytes!("../corpus/tvbus_datagrams/kcp-data");
+    assert_eq!(fed(datagrams), (4, 0));
+    let datagrams = include_bytes!("../corpus/tvbus_datagrams/kcp-inbound");
+    assert_eq!(fed(datagrams), (1, 1));
     let address = include_str!("../corpus/tvbus_messages/address");
     assert!(address.parse::<tvbus::Address>().is_ok());
     let ts = include_bytes!("../corpus/media_resync/aligned-packets");

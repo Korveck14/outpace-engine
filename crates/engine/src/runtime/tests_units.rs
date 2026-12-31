@@ -613,6 +613,7 @@ async fn casting_uses_the_current_http_address() {
         Shared {
             broadcasts: runtime.broadcasts.clone(),
             seed_registry: runtime.seed_registry.clone(),
+            tvbus: None,
             identity: runtime.identity.clone(),
             announce_port: runtime.announce_port_tx.clone(),
             reachability: runtime.reachability_tx.clone(),
@@ -854,6 +855,7 @@ async fn shutdown_waits_for_port_mapping_removal() {
         Shared {
             broadcasts: runtime.broadcasts.clone(),
             seed_registry: runtime.seed_registry.clone(),
+            tvbus: None,
             identity: runtime.identity.clone(),
             announce_port: runtime.announce_port_tx.clone(),
             reachability: runtime.reachability_tx.clone(),

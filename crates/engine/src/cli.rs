@@ -250,6 +250,7 @@ pub struct PlayArgs {
     /// magnet inputs resolve live descriptors through the authenticated catalog, requiring
     /// the descriptor to match the requested infohash. Remote Outpace broadcast Ace links require
     /// OUTPACE_BEP9_CONTENT_ID_FALLBACK=1; transport-file URLs are also supported.
+    /// A tvbus://<address> channel needs OUTPACE_ENABLE_TVBUS=1.
     pub input: String,
     /// Bootstrap peer to try in addition to configured discovery (repeatable).
     #[arg(long = "peer")]
@@ -301,6 +302,15 @@ impl PlaybackTarget {
         if input.starts_with("magnet:") {
             return magnet_target(input);
         }
+        if crate::tvbus_provider::has_scheme(input) {
+            if vod {
+                return Err("TVBus channels are live only".into());
+            }
+            return Ok(Self {
+                provider_id: input.to_owned(),
+                file_index: None,
+            });
+        }
         // A bare transport-file URL is unambiguous — accept it directly so a URL carrying its own
         // `&`-joined query string never has to be squeezed through the `acestream:?` form.
         if input.starts_with("http://") || input.starts_with("https://") {
@@ -325,7 +335,7 @@ impl PlaybackTarget {
             };
             return target.map(|target| target.with_file_index(file_index));
         }
-        Err("expected an acestream://, acestream:?, magnet:, or http(s):// URL".into())
+        Err("expected an acestream://, acestream:?, magnet:, tvbus://, or http(s):// URL".into())
     }
 
     fn with_file_index(mut self, file_index: Option<u32>) -> Self {
@@ -872,7 +882,6 @@ fn play_provider_from_config(
 
 async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     use crate::provider::StreamProvider;
-    use tokio::io::AsyncWriteExt;
 
     let target = if args.vod {
         PlaybackTarget::parse_vod(&args.input)
@@ -887,6 +896,9 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     crate::outbound_proxy::validate_proxy_config(&config)?;
     acestream_swarm::proxy::install(&config.proxy);
     crate::runtime::install_process_policy(&mut config);
+    if crate::tvbus_provider::has_scheme(&target.provider_id) {
+        return play_tvbus(&target.provider_id, config).await;
+    }
     let local_descriptors = config.private_descriptors.load()?;
 
     let identity = std::sync::Arc::new(crate::config::load_or_create_identity(&config.data_dir)?);
@@ -924,12 +936,55 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("outpace play: {e}");
         std::io::Error::other(e.to_string())
     })?;
+    write_live(&mut *source).await?;
+    Ok(())
+}
+
+async fn write_live(source: &mut dyn crate::provider::TsSource) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
     let mut stdout = tokio::io::stdout();
     while let Some(chunk) = source.next().await {
         stdout.write_all(&chunk).await?;
         stdout.flush().await?;
     }
     Ok(())
+}
+
+async fn play_tvbus(
+    id: &str,
+    mut config: crate::config::Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::provider::StreamProvider;
+
+    if !config.enable_tvbus {
+        let error = "TVBus is experimental and off; set OUTPACE_ENABLE_TVBUS=1 to play it";
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, error).into());
+    }
+    // As for Ace Stream, `play` accepts no connections.
+    config.enable_inbound = false;
+    let provider = crate::tvbus_provider::TvbusProvider::new(
+        &config,
+        crate::store_policy::StorePolicy::from_config(&config),
+        crate::tvbus_provider::InboundSettings::from_config(&config),
+        crate::session_policy::SessionPolicy::from_config(&config, None).fixed(),
+    );
+    eprintln!("outpace play: {id}");
+    let mut source = provider.open(id).await.map_err(|e| {
+        eprintln!("outpace play: {e}");
+        std::io::Error::other(e.to_string())
+    })?;
+    let written = tokio::select! {
+        written = write_live(&mut *source) => Some(written),
+        () = crate::runtime::interrupted() => None,
+    };
+    // Tell the peers and the broker, even if the reader has gone.
+    source.shutdown().await;
+    let Some(written) = written else {
+        // Returning would wait for a write to stdout, and its reader may have stopped.
+        std::process::exit(0);
+    };
+    Ok(written?)
 }
 
 /// Select the requested file (or the single file) of a resolved VOD and write exactly its
@@ -1671,6 +1726,13 @@ mod tests {
             parsed.provider_id,
             "89abcdef0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn tvbus_addresses_keep_their_scheme_and_case() {
+        let input = "tvbus://12R813tVL89596Gs7ZZzu69PJGfA1ayFy9S9nbRBXKtr5iJpZGo";
+        assert_eq!(PlaybackTarget::parse(input).unwrap().provider_id, input);
+        assert!(PlaybackTarget::parse_vod(input).is_err());
     }
 
     #[test]

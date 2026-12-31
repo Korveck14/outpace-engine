@@ -2,7 +2,9 @@
 //!
 //! `TVBUS_ADDRESS` is the channel address, which must never be recorded in the repository.
 //! `TVBUS_SECONDS` (default 60) is how long to play, and `TVBUS_OUTPUT` optionally names a file
-//! for the media, for checking with a decoder. Output never identifies the channel or a peer.
+//! for the media, for checking with a decoder. `TVBUS_TRANSPORT` can be `tcp` or `udp` to use
+//! only that one, and `TVBUS_UPLOAD=0` turns uploading off. Output never identifies the channel
+//! or a peer.
 //!
 //! ```sh
 //! TVBUS_ADDRESS=... cargo test --release -p tvbus --test live -- --ignored --nocapture
@@ -13,15 +15,63 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tvbus::broker::{HttpReply, HttpRequest, MAX_REPLY};
-use tvbus::{PeerStream, Transport};
+use tvbus::{DatagramSocket, Listener, Options, PeerStream, Transport, Upload};
 
 /// Direct connections and just enough HTTP/1.1 for a plain `http://` broker.
-struct Direct;
+struct Direct {
+    tcp: bool,
+    udp: bool,
+}
+
+struct Socket(UdpSocket);
+
+impl DatagramSocket for Socket {
+    fn local_port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddrV4>> {
+        match ready!(self.0.poll_recv_from(cx, buffer))? {
+            std::net::SocketAddr::V4(from) => Poll::Ready(Ok(from)),
+            _ => Poll::Ready(Err(malformed())),
+        }
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        datagram: &[u8],
+        to: SocketAddrV4,
+    ) -> Poll<io::Result<()>> {
+        if !public((*to.ip()).into()) {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.0.poll_send_to(cx, datagram, to.into()))?;
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct Inbound(TcpListener);
+
+#[async_trait]
+impl Listener for Inbound {
+    async fn accept(&mut self) -> io::Result<(Box<dyn PeerStream>, SocketAddrV4)> {
+        match self.0.accept().await? {
+            (stream, std::net::SocketAddr::V4(from)) => Ok((Box::new(stream), from)),
+            _ => Err(malformed()),
+        }
+    }
+}
 
 fn public(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if !(ip.is_private()
@@ -84,12 +134,28 @@ impl Transport for Direct {
     }
 
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>> {
-        if !public((*peer.ip()).into()) {
+        if !self.tcp || !public((*peer.ip()).into()) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let stream = TcpStream::connect(peer).await?;
         stream.set_nodelay(true)?;
         Ok(Box::new(stream))
+    }
+
+    async fn bind_udp(&self) -> io::Result<Arc<dyn DatagramSocket>> {
+        if !self.udp {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Arc::new(Socket(UdpSocket::bind("0.0.0.0:0").await?)))
+    }
+
+    async fn listen(&self, port: u16) -> io::Result<Box<dyn Listener>> {
+        if !self.tcp {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Box::new(Inbound(
+            TcpListener::bind(("0.0.0.0", port)).await?,
+        )))
     }
 }
 
@@ -149,8 +215,23 @@ async fn plays_a_live_channel() {
     let mut output = std::env::var_os("TVBUS_OUTPUT")
         .map(|path| io::BufWriter::new(std::fs::File::create(path).unwrap()));
 
+    let only = std::env::var("TVBUS_TRANSPORT").unwrap_or_default();
+    let transport = Direct {
+        tcp: only != "udp",
+        udp: only != "tcp",
+    };
+    let quiet = std::env::var("TVBUS_UPLOAD").is_ok_and(|text| text == "0");
+    let options = Options {
+        behind: Duration::from_secs(15),
+        upload: (!quiet).then_some(Upload {
+            retention: Duration::from_secs(45),
+            max_bytes: 128 << 20,
+            max_inbound: tokio::sync::watch::channel(16).1,
+        }),
+    };
+
     let began = Instant::now();
-    let mut stream = tvbus::open(&address, Arc::new(Direct), Duration::from_secs(15))
+    let mut stream = tvbus::open(&address, Arc::new(transport), options)
         .await
         .unwrap();
     let registered = began.elapsed();
@@ -185,6 +266,7 @@ async fn plays_a_live_channel() {
         "{blocks} blocks, {} bytes, {gaps} gaps, {} skips, {} peers at the end",
         last.downloaded, last.skips, last.peers
     );
+    println!("{} bytes uploaded", last.uploaded);
     println!("longest wait {longest_wait:.2?}, least media ahead {least_ahead:.2} s");
     println!(
         "{} packets, {} lost sync, {} continuity errors",

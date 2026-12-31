@@ -31,6 +31,11 @@ fn channel(scripts: Vec<Script>, media: fn(u32) -> Vec<u8>) -> Arc<Fake> {
     fake
 }
 
+fn seeding(config: &Config) -> Seeding {
+    let store = StorePolicy::from_config(config);
+    Seeding::new(config, store, InboundSettings::from_config(config))
+}
+
 fn provider(fake: Arc<Fake>) -> TvbusProvider {
     let policy = SessionPolicy {
         startup_buffer: StartupBufferConfig {
@@ -39,7 +44,10 @@ fn provider(fake: Arc<Fake>) -> TvbusProvider {
         },
         ..SessionPolicy::default()
     };
-    TvbusProvider::with_transport(fake, watch::channel(Arc::new(policy)).1)
+    let config = Config::default();
+    let seeding = seeding(&config);
+    let transport = Box::new(move || fake.clone() as Arc<dyn Transport>);
+    TvbusProvider::with_transport(transport, watch::channel(Arc::new(policy)).1, seeding)
 }
 
 fn first_id(chunk: &[u8]) -> u32 {
@@ -220,14 +228,92 @@ async fn both_spellings_share_one_session() {
 
 #[tokio::test]
 async fn the_engine_transport_refuses_private_brokers_and_peers() {
+    let config = Config {
+        peer_listen: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let transport = EngineTransport::new(&InboundSettings::from_config(&config));
     let request = HttpRequest {
         url: "http://127.0.0.1:9/v1/new_peer".into(),
         headers: vec![],
         body: vec![],
+        direct_only: true,
     };
-    let error = EngineTransport.post(request).await.unwrap_err();
+    let error = transport.post(request).await.unwrap_err();
     assert!(!error.to_string().contains("127.0.0.1"));
     let peer = "127.0.0.1:9".parse().unwrap();
-    let error = EngineTransport.dial(peer).await.err().unwrap();
+    let error = transport.dial(peer).await.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+    // A datagram for a private address is dropped, and so is one from there.
+    let ours = transport.bind_udp().await.unwrap();
+    let port = ours.local_port();
+    let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(there) = other.local_addr().unwrap() else {
+        panic!()
+    };
+    let sent = std::future::poll_fn(|cx| ours.poll_send_to(cx, b"x", there)).await;
+    assert!(sent.is_ok());
+    other.send_to(b"x", ("127.0.0.1", port)).await.unwrap();
+    let mut buffer = [0; 16];
+    let quiet = Duration::from_millis(200);
+    let received = async {
+        let mut read = ReadBuf::new(&mut buffer);
+        std::future::poll_fn(|cx| ours.poll_recv_from(cx, &mut read)).await
+    };
+    assert!(tokio::time::timeout(quiet, received).await.is_err());
+    let mut buffer = [0; 16];
+    let received = other.recv_from(&mut buffer);
+    assert!(tokio::time::timeout(quiet, received).await.is_err());
+    // Callers use the same port over TCP.
+    let mut listener = transport.listen(port).await.unwrap();
+    let call = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let (_caller, accepted) = tokio::join!(call, listener.accept());
+    assert!(accepted.is_ok());
+}
+
+#[test]
+fn uploads_follow_the_seeding_settings() {
+    let upload = |change: fn(&mut Config)| {
+        let mut config = Config::default();
+        change(&mut config);
+        seeding(&config).upload()
+    };
+    let most = |change| *upload(change).unwrap().max_inbound.borrow();
+    let defaults = upload(|_| {}).unwrap();
+    assert_eq!(defaults.retention, Duration::from_secs(45));
+    assert_eq!(defaults.max_bytes, 128 << 20);
+    assert!(upload(|config| config.enable_seeding = false).is_none());
+    assert_eq!(most(|_| {}), 16);
+    assert_eq!(most(|config| config.enable_inbound = false), 0);
+    assert_eq!(most(|config| config.max_inbound_per_stream = 0), 64);
+    assert_eq!(most(|config| config.max_inbound_peers = 0), 1);
+}
+
+#[tokio::test]
+async fn open_channels_follow_inbound_changes() {
+    let mut config = Config::default();
+    let settings = InboundSettings::from_config(&config);
+    let store = StorePolicy::from_config(&config);
+    let upload = Seeding::new(&config, store, settings.clone()).upload();
+    let limit = upload.unwrap().max_inbound;
+    config.max_inbound_per_stream = 1;
+    settings.set_limits(&config);
+    assert_eq!(*limit.borrow(), 1);
+    config.enable_inbound = false;
+    config.peer_listen = "[::1]:8621".parse().unwrap();
+    settings.set_limits(&config);
+    assert_eq!(*limit.borrow(), 1, "only a reload changes the listener");
+    settings.set_listener(&config);
+    assert_eq!(*limit.borrow(), 0);
+
+    // An IPv6 address must not turn into every IPv4 address.
+    let transport = EngineTransport::new(&settings);
+    assert!(transport.bind_udp().await.is_err());
+    assert!(transport.listen(0).await.is_err());
+    config.peer_listen = "[::]:8621".parse().unwrap();
+    settings.set_listener(&config);
+    assert!(EngineTransport::new(&settings).bind_udp().await.is_ok());
+    // A channel that is already open keeps all its sockets on one address.
+    assert!(transport.bind_udp().await.is_err());
 }

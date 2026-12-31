@@ -74,6 +74,9 @@ async fn exchange(
         policy,
         request.connect_timeout,
         request.loopback_only,
+        (!request.loopback_only)
+            .then(crate::proxy::active)
+            .flatten(),
     )
     .await?;
     let mut headers = HeaderMap::new();
@@ -155,13 +158,14 @@ async fn exchange(
     })
 }
 
-/// One client for one attempt: through the active proxy, or pinned to one checked address.
+/// One client for one attempt: through `proxy`, or pinned to one checked address.
 async fn pinned_client(
     host: &str,
     port: u16,
     policy: FetchPolicy,
     connect_timeout: Duration,
     loopback_only: bool,
+    proxy: Option<&crate::proxy::ProxyEndpoint>,
 ) -> Result<reqwest::Client, FetchError> {
     let builder = guarded_client_builder()
         .no_gzip()
@@ -172,7 +176,6 @@ async fn pinned_client(
         .connect_timeout(connect_timeout)
         .http1_only()
         .http1_max_headers(MAX_SOURCE_HEADERS);
-    let proxy = (!loopback_only).then(crate::proxy::active).flatten();
     let builder = match proxy {
         // The proxy resolves the name (`socks5h`); nothing is looked up locally.
         Some(proxy) => builder.proxy(proxy.reqwest_proxy().ok_or(FetchError::ClientBuildFailed)?),
@@ -226,6 +229,8 @@ pub struct PostRequest<'a> {
     /// Sent exactly as given; nothing else is added beyond what HTTP needs.
     pub headers: &'a [(&'static str, String)],
     pub body: Vec<u8>,
+    /// Fail with [`FetchError::ConnectFailed`] instead of using the outbound proxy.
+    pub direct_only: bool,
     /// The largest reply body read; a longer one fails with [`FetchError::BodyTooLarge`].
     pub max_body: usize,
     pub connect_timeout: Duration,
@@ -241,8 +246,13 @@ pub async fn post(request: PostRequest<'_>) -> Result<(u16, Vec<u8>), FetchError
         let url = &request.url.0;
         let host = normalized_host(url)?;
         let port = url.port_or_known_default().ok_or(FetchError::NoPort)?;
-        let client =
-            pinned_client(host, port, request.policy, request.connect_timeout, false).await?;
+        // Checked where the route is chosen, so no proxy can take over in between.
+        let proxy = crate::proxy::active();
+        if request.direct_only && proxy.is_some() {
+            return Err(FetchError::ConnectFailed);
+        }
+        let timeout = request.connect_timeout;
+        let client = pinned_client(host, port, request.policy, timeout, false, proxy).await?;
         let mut headers = HeaderMap::new();
         for (name, value) in request.headers {
             let name = header::HeaderName::from_bytes(name.as_bytes())
@@ -300,6 +310,7 @@ mod tests {
             },
             headers,
             body: b"synthetic".to_vec(),
+            direct_only: false,
             max_body: 8,
             connect_timeout: Duration::from_secs(5),
             deadline: Duration::from_secs(10),

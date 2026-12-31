@@ -309,9 +309,12 @@ Other environment variables parsed by the daemon include:
   there is no background discovery. `play` needs an `OUTPACE_BIND` the renderer can reach: a
   loopback bind fails with `409` `loopback_bind`. See the [cast routes](native-api.md#casting).
 - `OUTPACE_ENABLE_TVBUS` - adds the experimental `tvbus` provider, which plays public TVBus
-  channels at `/streams/tvbus/<id>`, default off; strict boolean. It uses TCP peers only and
-  uploads nothing. Broker requests and peer connections go only to public addresses. With
-  `OUTPACE_PROXY` active they go through it, and the proxy resolves broker host names, so only
+  channels at `/streams/tvbus/<id>`, default off; strict boolean. It connects to peers
+  over TCP and UDP. Uploading and accepting connections follow the seeding, inbound and seed
+  store settings; each channel uses random ports on the address of `OUTPACE_PEER_LISTEN`,
+  for UDP and, when it accepts connections, TCP. An IPv6 address other than `[::]` leaves only
+  outgoing TCP. Broker requests and peer connections go only to public addresses. With
+  `OUTPACE_PROXY` active they go through it, without UDP or inbound connections, and the proxy resolves broker host names, so only
   the proxy can restrict where those lead. Private peer mode refuses to start with it on.
 - `OUTPACE_ACE_COMPAT` - enables the supported Ace HTTP subset, default on. Accepts
   exactly `1`, `true`, `0`, or `false`. A present value takes precedence over the legacy
