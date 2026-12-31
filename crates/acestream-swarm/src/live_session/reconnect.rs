@@ -775,7 +775,11 @@ mod tests {
         let first = Instant::now();
         candidates.pool_lost(addr(2), first);
         let now = first + Duration::from_secs(12);
-        candidates.failed(addr(2), now);
+        let mut losses = 1;
+        super::super::record_activation_failure(&mut candidates, &mut losses, addr(2), now);
+        assert_eq!(losses, 2);
+        assert_eq!(candidates.explorations(addr(2)), 1);
+        assert_eq!(candidates.failure_snapshot(addr(2)).unwrap().0, 2);
         candidates.pool_lost(addr(3), now);
         assert_eq!(candidates.prefer_recent_producers(now), 0);
         assert_eq!(candidates.eligible(now), vec![addr(4)]);

@@ -1,5 +1,18 @@
 use super::*;
 
+/// Activation failed before admission. Count the failed opportunity without
+/// treating it as a departure from the active pool for producer priority.
+pub(super) fn record_activation_failure(
+    candidates: &mut SessionCandidates,
+    loss_count: &mut usize,
+    addr: SocketAddrV4,
+    now: Instant,
+) {
+    candidates.explored(addr);
+    candidates.failed(addr, now);
+    *loss_count = loss_count.saturating_add(1);
+}
+
 pub(super) fn record_pool_losses(
     candidates: &mut SessionCandidates,
     loss_count: &mut usize,
