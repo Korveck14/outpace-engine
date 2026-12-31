@@ -88,7 +88,7 @@ outpace play --vod acestream://0123456789abcdef0123456789abcdef01234567 > movie.
 | `acestream:?magnet=<encoded magnet>` | A BitTorrent v1 magnet, reduced to its infohash. |
 | `https://host/path.acelive?a=1&b=2` | A transport-file URL given directly. Use this form when the URL has its own `&` query. It can't carry a file index; for one file of a multi-file torrent use `acestream:?url=<encoded URL>&index=<n>`. |
 | `magnet:?xt=urn:btih:<hash>` | A v1 magnet (40 hex or 32 base32 characters). `urn:btmh:` (v2) isn't supported. |
-| `tvbus://<address>` | (edge) A [TVBus](TVBus) channel. Needs `OUTPACE_ENABLE_TVBUS=1`. Live only. |
+| `tvbus://<address>` | (from v1.8.0) A [TVBus](TVBus) channel. Needs `OUTPACE_ENABLE_TVBUS=1`. Live only. |
 | `local:<alias>` | A local descriptor in [private peer mode](Private-Peer-Mode). |
 
 Rules for these inputs:
